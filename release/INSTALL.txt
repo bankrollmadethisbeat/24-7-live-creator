@@ -1,7 +1,7 @@
-24/7 Live Creator 1.3.2
+24/7 Live Creator 1.3.3
 
 Install
-1. Run 24-7-Live-Creator-Setup-1.3.2.exe.
+1. Run 24-7-Live-Creator-Setup-1.3.3.exe.
 2. Finish the installer.
 3. Open 24-7 Live Creator from the Desktop, Start menu, or Windows search.
 
