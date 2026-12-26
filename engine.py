@@ -1080,7 +1080,7 @@ def list_youtube_entries(url: str) -> list[dict]:
                 text=True,
                 encoding="utf-8",
                 errors="ignore",
-                timeout=120,
+                timeout=300,
                 creationflags=CREATE_NO_WINDOW,
                 env=tool_env(),
             )
@@ -1305,6 +1305,31 @@ def video_files_for_id(dest_dir: Path, video_id: str) -> list[Path]:
     return matches
 
 
+def id_download_files(dest_dir: Path, video_id: str) -> list[Path]:
+    marker = f" - {video_id} - "
+    files = []
+    if not dest_dir.exists():
+        return files
+    for path in dest_dir.rglob("*"):
+        if not path.is_file():
+            continue
+        if video_id_from_name(path) == video_id or marker in f" {path.name} " or video_id in path.name:
+            files.append(path)
+    return files
+
+
+def clear_incomplete_downloads_for_id(dest_dir: Path, video_id: str) -> None:
+    for path in id_download_files(dest_dir, video_id):
+        complete = is_complete_video_file(path) and file_has_real_audio(path)
+        if complete:
+            continue
+        log_line(f"Removing incomplete download for {video_id}: {path.name}")
+        try:
+            path.unlink()
+        except OSError:
+            pass
+
+
 def existing_audio_file(video_id: str, dest_dir: Path) -> Path | None:
     search_dirs = [dest_dir]
     library = download_root()
@@ -1335,6 +1360,7 @@ def download_one_id(video_id: str, dest_dir: Path, index: int) -> None:
     if existing_audio_file(video_id, dest_dir):
         log_line(f"Skipping already downloaded video with audio: {video_id}")
         return
+    clear_incomplete_downloads_for_id(dest_dir, video_id)
     outtmpl = str(dest_dir / f"{index:03d} - {video_id} - %(title).70B.%(ext)s")
     for attempt in range(3):
         for client in YOUTUBE_CLIENTS:
@@ -1343,6 +1369,7 @@ def download_one_id(video_id: str, dest_dir: Path, index: int) -> None:
             run_yt_dlp(f"https://www.youtube.com/watch?v={video_id}", dest_dir, client, outtmpl)
             if existing_audio_file(video_id, dest_dir):
                 return
+            clear_incomplete_downloads_for_id(dest_dir, video_id)
         log_line(f"Retrying video {video_id} with audio ({attempt + 1}/3).")
     raise RuntimeError(f"Could not download video {video_id} with audio.")
 
@@ -1426,7 +1453,11 @@ def download_url(url: str, dest_dir: Path) -> list[Path]:
     expected = len(video_ids) if video_ids else 1
     purge_silent_videos(dest_dir)
     if video_ids:
+        for video_id in video_ids:
+            if not existing_audio_file(video_id, dest_dir):
+                clear_incomplete_downloads_for_id(dest_dir, video_id)
         skipped = len(video_ids) - len(missing_playlist_ids(dest_dir, video_ids))
+        missing_count = expected - skipped
         if skipped:
             log_line(f"Skipping {skipped} playlist video(s) already downloaded with audio.")
             write_status(
@@ -1440,24 +1471,72 @@ def download_url(url: str, dest_dir: Path) -> list[Path]:
             log_line(f"Using {len(files)} downloaded video(s) with audio from {dest_dir}.")
             write_status(state="preparing", message=f"Using {len(files)} downloaded videos...")
             return require_audio(files)
-        log_line(f"Downloading missing playlist videos: {url}")
-        write_status(state="downloading", message=f"Downloading playlist videos with audio to {video_library()}...")
-        try:
-            download_ids_parallel(video_ids, dest_dir)
-        except RuntimeError:
-            if stop_requested():
-                raise
-            log_line("Some playlist videos still need audio. Retrying the missing videos.")
-        purge_silent_videos(dest_dir)
-        for _ in range(3):
+        if skipped:
+            log_line(f"Downloading {missing_count} missing playlist video(s) with audio.")
+            write_status(
+                state="downloading",
+                message=f"Downloading {missing_count} missing video(s) with audio...",
+                index=skipped,
+                total=expected,
+            )
+        else:
+            log_line(f"Downloading all {expected} playlist videos with audio: {url}")
+            write_status(
+                state="downloading",
+                message=f"Downloading all {expected} playlist videos with audio...",
+                index=0,
+                total=expected,
+            )
+        attempt = 1
+        stalled = 0
+        while not stop_requested():
             missing = missing_playlist_ids(dest_dir, video_ids)
             if not missing:
                 break
-            download_missing_ids(missing, dest_dir, video_ids)
+            have = expected - len(missing)
+            if attempt == 1 and have == 0:
+                log_line(f"Try {attempt}: downloading all {expected} playlist videos with audio.")
+                write_status(
+                    state="downloading",
+                    message=f"Try {attempt}: downloading all {expected} playlist videos with audio...",
+                    index=0,
+                    total=expected,
+                )
+            else:
+                log_line(f"Try {attempt}: downloading {len(missing)} missed playlist video(s) with audio.")
+                write_status(
+                    state="downloading",
+                    message=f"Try {attempt}: downloading {len(missing)} missed video(s) with audio...",
+                    index=have,
+                    total=expected,
+                )
+            try:
+                if attempt == 1:
+                    download_ids_parallel(video_ids, dest_dir)
+                else:
+                    download_missing_ids(missing, dest_dir, video_ids)
+            except RuntimeError:
+                if stop_requested():
+                    raise
+                log_line(f"Try {attempt} missed some videos. Trying the missed videos again.")
             purge_silent_videos(dest_dir)
+            for video_id in missing_playlist_ids(dest_dir, video_ids):
+                clear_incomplete_downloads_for_id(dest_dir, video_id)
+            still_missing = missing_playlist_ids(dest_dir, video_ids)
+            if not still_missing:
+                break
+            if len(still_missing) >= len(missing):
+                stalled += 1
+            else:
+                stalled = 0
+            if stalled >= 3:
+                break
+            attempt += 1
+        if stop_requested():
+            raise RuntimeError("Stopped")
         files = ordered_playlist_files(dest_dir, video_ids)
         missing = missing_playlist_ids(dest_dir, video_ids)
-        if missing:
+        if missing or len(files) != expected:
             raise RuntimeError(
                 f"Only {len(files)} of {expected} playlist videos downloaded with audio. Press PREPARE VIDEOS again."
             )
