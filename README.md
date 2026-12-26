@@ -18,6 +18,9 @@ The live keeps running if you close the window. The installer does not need Pyth
 
 When the app opens, it checks GitHub for a newer release. If one is available, **DOWNLOAD UPDATE** opens the new installer.
 
+GitHub: https://github.com/bankrollmadethisbeat/24-7-live-creator
+Releases: https://github.com/bankrollmadethisbeat/24-7-live-creator/releases
+
 ## Stop
 
 - Press **STOP** in the software, or

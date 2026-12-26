@@ -15,6 +15,7 @@ Use
 
 Updates
 When the app opens, it checks GitHub for a newer version. If an update is available, press DOWNLOAD UPDATE and run the new installer.
+https://github.com/bankrollmadethisbeat/24-7-live-creator/releases
 
 Video folder
 - Default folder: Videos\24-7 Live Creator
