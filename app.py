@@ -23,6 +23,7 @@ from engine import (
     ensure_video_library,
     extract_stream_key,
     find_ffmpeg,
+    mask_key,
     is_live_running,
     load_config,
     open_video_library,
@@ -33,6 +34,7 @@ from engine import (
     preview_playlist,
     start_supervisor,
     start_watchdog,
+    videos_are_ready,
 )
 
 UI_DIR = BUNDLE / "web" / "dist"
@@ -99,6 +101,7 @@ def status_payload() -> dict:
         "total": int(status.get("total") or 0),
         "uptime_sec": int(status.get("uptime_sec") or 0),
         "error": str(status.get("error") or ""),
+        "prepared": videos_are_ready(),
     }
 
 
@@ -111,7 +114,9 @@ def public_config() -> dict:
         "title": str(cfg.get("title") or "24/7 Live"),
         "description": str(cfg.get("description") or ""),
         "playlist": str(cfg.get("playlist") or ""),
-        "stream_key": str(cfg.get("stream_key") or ""),
+        "stream_key": "",
+        "has_stream_key": bool(extract_stream_key(str(cfg.get("stream_key") or ""))),
+        "stream_key_masked": mask_key(str(cfg.get("stream_key") or "")),
         "resolution": resolution,
         "video_dir": str(cfg.get("video_dir") or ""),
         "ffmpeg": bool(find_ffmpeg()),
@@ -125,7 +130,9 @@ def apply_form(data: dict) -> dict:
     if "playlist" in data:
         cfg["playlist"] = str(data.get("playlist") or "").strip()
     if "stream_key" in data:
-        cfg["stream_key"] = extract_stream_key(str(data.get("stream_key") or ""))
+        incoming = extract_stream_key(str(data.get("stream_key") or ""))
+        if incoming:
+            cfg["stream_key"] = incoming
     if "title" in data:
         cfg["title"] = str(data.get("title") or "").strip()[:100] or "24/7 Live"
     if "description" in data:
@@ -182,6 +189,17 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, _format: str, *_args) -> None:
         return
 
+    def _local_request(self) -> bool:
+        host = (self.headers.get("Host") or "").split("%")[0].strip().lower()
+        if host not in {f"{HOST}:{PORT}", f"localhost:{PORT}"}:
+            self._send(403, {"error": "Forbidden"})
+            return False
+        origin = (self.headers.get("Origin") or "").strip().lower()
+        if origin and origin not in {f"http://{HOST}:{PORT}", f"http://localhost:{PORT}"}:
+            self._send(403, {"error": "Forbidden"})
+            return False
+        return True
+
     def _send(self, code: int, payload: dict | None = None, body: bytes | None = None, content_type: str = "application/json") -> None:
         data = body if body is not None else json.dumps(payload or {}).encode("utf-8")
         self.send_response(code)
@@ -203,6 +221,8 @@ class Handler(BaseHTTPRequestHandler):
         return data if isinstance(data, dict) else {}
 
     def do_GET(self) -> None:
+        if not self._local_request():
+            return
         path = urlparse(self.path).path
         if path == "/api/bootstrap":
             self._send(200, public_config())
@@ -216,12 +236,33 @@ class Handler(BaseHTTPRequestHandler):
         self._serve_ui(path)
 
     def do_POST(self) -> None:
+        if not self._local_request():
+            return
         path = urlparse(self.path).path
         data = self._read_json()
         try:
             if path == "/api/config":
                 apply_form(data)
                 self._send(200, {"ok": True})
+                return
+            if path == "/api/prepare":
+                cfg = apply_form(data)
+                if not str(cfg.get("playlist") or "").strip():
+                    self._send(400, {"error": "Paste a YouTube playlist or choose video files."})
+                    return
+                if not find_ffmpeg():
+                    self._send(400, {"error": "FFmpeg was not found. Reinstall 24/7 Live Creator."})
+                    return
+                try:
+                    ensure_video_library(cfg)
+                except OSError:
+                    self._send(400, {"error": "The video folder cannot be used. Choose another folder."})
+                    return
+                if is_live_running():
+                    self._send(409, {"error": "Videos are already being prepared or the live is running."})
+                    return
+                start_supervisor(prepare_only=True)
+                self._send(200, status_payload())
                 return
             if path == "/api/start":
                 cfg = apply_form(data)
@@ -241,6 +282,9 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 if is_live_running():
                     self._send(409, {"error": "The 24/7 live is already running."})
+                    return
+                if not videos_are_ready(cfg):
+                    self._send(400, {"error": "Prepare videos first. Press PREPARE VIDEOS."})
                     return
                 start_supervisor()
                 self._send(200, status_payload())
@@ -406,6 +450,10 @@ def bind_server() -> ThreadingHTTPServer:
 def main(open_ui: bool = True) -> None:
     global SERVER
     try:
+        from engine import cleanup_legacy_watchdogs, redact_log_files
+
+        redact_log_files()
+        cleanup_legacy_watchdogs()
         start_watchdog()
     except Exception:
         pass

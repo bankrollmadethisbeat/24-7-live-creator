@@ -43,6 +43,7 @@ LOGS = DATA / "logs"
 STATUS_PATH = DATA / "status.json"
 STOP_FLAG = DATA / "stop.flag"
 WANTED_FLAG = DATA / "wanted.flag"
+PREPARE_FLAG = DATA / "prepare.flag"
 ENGINE_PID = DATA / "engine.pid"
 FFMPEG_PID = DATA / "ffmpeg.pid"
 SUPERVISOR_PID = DATA / "supervisor.pid"
@@ -60,8 +61,16 @@ FORMAT_LEFTOVER_RE = re.compile(r"\.f\d+\.", re.I)
 YOUTUBE_CLIENTS = ("web_embedded", "mweb")
 DOWNLOAD_WORKERS = 3
 DOWNLOAD_FRAGMENTS = 8
+NORMALIZE_WORKERS = 3
+PLAYLIST_IDS_FILE = "playlist-ids.json"
+AUDIO_CACHE_FILE = "audio-ok.json"
+GOP_CACHE_FILE = "gop-ok.json"
+MAX_LIVE_IDR_GAP = 2.5
+VIDEO_ID_RE = re.compile(r"(?:^|\s-\s)([A-Za-z0-9_-]{11})(?:\s-\s|$)")
 CHILD_LOCK = threading.Lock()
+STATUS_LOCK = threading.Lock()
 ACTIVE_CHILDREN: set[int] = set()
+ENCODER_CACHE: str | None = None
 YOUTUBE_RE = re.compile(
     r"(https?://)?(www\.)?(youtube\.com|youtu\.be|music\.youtube\.com|m\.youtube\.com)/",
     re.I,
@@ -232,6 +241,41 @@ def mask_key(key: str) -> str:
     return key[:4] + "..." + key[-4:]
 
 
+def redact_text(text: str, key: str = "") -> str:
+    clean = str(text or "")
+    secret = extract_stream_key(key)
+    if not secret:
+        try:
+            if CONFIG_PATH.exists():
+                loaded = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    secret = extract_stream_key(str(loaded.get("stream_key") or ""))
+        except Exception:
+            secret = ""
+    if secret:
+        clean = clean.replace(secret, "****")
+    return re.sub(r"((?:rtmps?)://[^\s\"']+/live2/)[^\s\"']+", r"\1****", clean, flags=re.I)
+
+
+def redact_log_files() -> None:
+    ensure_dirs()
+    if not LOGS.exists():
+        return
+    for path in LOGS.iterdir():
+        if not path.is_file():
+            continue
+        try:
+            original = path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        redacted = redact_text(original)
+        if redacted != original:
+            try:
+                path.write_text(redacted, encoding="utf-8")
+            except OSError:
+                pass
+
+
 def python_exe() -> str:
     if frozen():
         return str(Path(sys.executable).resolve())
@@ -243,16 +287,17 @@ def python_exe() -> str:
     return str(exe)
 
 
-def launch_command(mode: str) -> list[str]:
+def launch_command(mode: str, extra: list[str] | None = None) -> list[str]:
+    extra = extra or []
     if frozen():
-        return [python_exe(), f"--{mode}"]
+        return [python_exe(), f"--{mode}", *extra]
     script = {
         "engine": "engine.py",
         "supervisor": "supervisor.py",
         "watchdog": "watchdog.py",
     }[mode]
     runner = pythonw_exe() if mode in {"supervisor", "watchdog"} else python_exe()
-    return [runner, str(Path(__file__).resolve().parent / script)]
+    return [runner, str(Path(__file__).resolve().parent / script), *extra]
 
 
 def tool_env() -> dict[str, str]:
@@ -292,12 +337,23 @@ def find_ffprobe() -> Path | None:
 
 def write_status(**fields) -> None:
     ensure_dirs()
-    current = read_status()
-    current.update(fields)
-    current["updated_at"] = utc_now()
-    tmp = STATUS_PATH.with_suffix(".tmp")
-    tmp.write_text(json.dumps(current, indent=2), encoding="utf-8")
-    tmp.replace(STATUS_PATH)
+    with STATUS_LOCK:
+        current = read_status()
+        current.update(fields)
+        current["updated_at"] = utc_now()
+        tmp = STATUS_PATH.with_name(f"status.{threading.get_ident()}.tmp")
+        payload = json.dumps(current, indent=2)
+        last_error: OSError | None = None
+        for _ in range(8):
+            try:
+                tmp.write_text(payload, encoding="utf-8")
+                tmp.replace(STATUS_PATH)
+                return
+            except OSError as exc:
+                last_error = exc
+                time.sleep(0.05)
+        if last_error:
+            raise last_error
 
 
 def read_status() -> dict:
@@ -320,7 +376,7 @@ def read_status() -> dict:
 def log_line(message: str) -> None:
     ensure_dirs()
     stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    line = f"[{stamp}] {message}"
+    line = f"[{stamp}] {redact_text(message)}"
     log_path = LOGS / "live.log"
     with log_path.open("a", encoding="utf-8") as handle:
         handle.write(line + "\n")
@@ -435,11 +491,27 @@ def set_wanted(enabled: bool) -> None:
         pass
 
 
+def prepare_requested() -> bool:
+    return PREPARE_FLAG.exists()
+
+
+def set_prepare(enabled: bool) -> None:
+    ensure_dirs()
+    if enabled:
+        PREPARE_FLAG.write_text("prepare", encoding="utf-8")
+        return
+    try:
+        PREPARE_FLAG.unlink()
+    except OSError:
+        pass
+
+
 def request_stop() -> None:
     ensure_dirs()
     set_wanted(False)
+    set_prepare(False)
     STOP_FLAG.write_text("stop", encoding="utf-8")
-    write_status(state="stopping", message="Stopping live...")
+    write_status(state="stopping", message="Stopping...")
     python_names = helper_names()
     targets = (
         (FFMPEG_PID, ("ffmpeg.exe",)),
@@ -643,6 +715,96 @@ def file_has_audio(path: Path) -> bool:
         return False
 
 
+def max_idr_gap(path: Path) -> float | None:
+    probe = find_ffprobe()
+    if not probe:
+        return None
+    try:
+        result = subprocess.run(
+            [
+                str(probe),
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-skip_frame",
+                "nokey",
+                "-show_entries",
+                "frame=key_frame,pts_time",
+                "-of",
+                "csv=p=0",
+                str(path),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="ignore",
+            timeout=180,
+            creationflags=CREATE_NO_WINDOW,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    times: list[float] = []
+    for line in (result.stdout or "").splitlines():
+        parts = [part.strip() for part in line.split(",")]
+        if len(parts) < 2:
+            continue
+        if parts[0] not in {"1", "1.0"}:
+            continue
+        try:
+            times.append(float(parts[1]))
+        except ValueError:
+            continue
+    if len(times) < 2:
+        return None
+    return max(later - earlier for earlier, later in zip(times, times[1:]))
+
+
+def file_has_live_gop(path: Path) -> bool:
+    gap = max_idr_gap(path)
+    return gap is not None and gap <= MAX_LIVE_IDR_GAP
+
+
+def gop_cache_path(ready_dir: Path) -> Path:
+    return ready_dir / GOP_CACHE_FILE
+
+
+def remember_live_gop(path: Path) -> None:
+    cache_path = gop_cache_path(path.parent)
+    cache: dict = {}
+    if cache_path.exists():
+        try:
+            loaded = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                cache = loaded
+        except (OSError, json.JSONDecodeError):
+            cache = {}
+    try:
+        stat = path.stat()
+    except OSError:
+        return
+    cache[path.name] = {"size": stat.st_size, "mtime": int(stat.st_mtime)}
+    try:
+        cache_path.write_text(json.dumps(cache, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def cached_live_gop(path: Path) -> bool:
+    cache_path = gop_cache_path(path.parent)
+    if not cache_path.exists():
+        return False
+    try:
+        cache = json.loads(cache_path.read_text(encoding="utf-8"))
+        stat = path.stat()
+    except (OSError, json.JSONDecodeError):
+        return False
+    item = cache.get(path.name) if isinstance(cache, dict) else None
+    if not isinstance(item, dict):
+        return False
+    return int(item.get("size") or 0) == stat.st_size and int(item.get("mtime") or 0) == int(stat.st_mtime)
+
+
 def audio_max_volume(path: Path, start: float = 0.0) -> float | None:
     ffmpeg = find_ffmpeg()
     if not ffmpeg:
@@ -676,7 +838,58 @@ def audio_max_volume(path: Path, start: float = 0.0) -> float | None:
         return None
 
 
+def audio_cache_path(folder: Path) -> Path:
+    return folder / AUDIO_CACHE_FILE
+
+
+def audio_stamp(path: Path) -> str:
+    stat = path.stat()
+    return f"{stat.st_size}:{int(stat.st_mtime)}"
+
+
+def load_audio_cache(folder: Path) -> dict[str, str]:
+    path = audio_cache_path(folder)
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_audio_cache(folder: Path, cache: dict[str, str]) -> None:
+    try:
+        audio_cache_path(folder).write_text(json.dumps(cache, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def cached_real_audio(path: Path) -> bool | None:
+    try:
+        stamp = audio_stamp(path)
+    except OSError:
+        return None
+    cached = load_audio_cache(path.parent).get(path.name)
+    if cached == stamp:
+        return True
+    return None
+
+
+def remember_real_audio(path: Path) -> None:
+    try:
+        stamp = audio_stamp(path)
+    except OSError:
+        return
+    cache = load_audio_cache(path.parent)
+    cache[path.name] = stamp
+    save_audio_cache(path.parent, cache)
+
+
 def file_has_real_audio(path: Path) -> bool:
+    cached = cached_real_audio(path)
+    if cached is True:
+        return True
     if not file_has_audio(path):
         return False
     duration = 0.0
@@ -696,8 +909,12 @@ def file_has_real_audio(path: Path) -> bool:
             continue
         peaks.append(peak)
     if not peaks:
+        remember_real_audio(path)
         return True
-    return max(peaks) > -70.0
+    has_audio = max(peaks) > -70.0
+    if has_audio:
+        remember_real_audio(path)
+    return has_audio
 
 
 def videos_with_audio(paths: list[Path]) -> list[Path]:
@@ -935,6 +1152,59 @@ def list_youtube_ids(url: str) -> list[str]:
         return []
 
 
+def playlist_ids_path(dest_dir: Path) -> Path:
+    return dest_dir / PLAYLIST_IDS_FILE
+
+
+def load_saved_playlist_ids(dest_dir: Path) -> list[str]:
+    path = playlist_ids_path(dest_dir)
+    if not path.exists():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    if not isinstance(data, list):
+        return []
+    ids = []
+    seen = set()
+    for item in data:
+        video_id = str(item or "").strip()
+        if video_id and video_id not in seen:
+            ids.append(video_id)
+            seen.add(video_id)
+    return ids
+
+
+def save_playlist_ids(dest_dir: Path, video_ids: list[str]) -> None:
+    if not video_ids:
+        return
+    try:
+        playlist_ids_path(dest_dir).write_text(json.dumps(video_ids, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def ids_from_download_names(dest_dir: Path) -> list[str]:
+    ids = []
+    seen = set()
+    for path in collect_local_videos(dest_dir):
+        match = VIDEO_ID_RE.search(path.stem)
+        if not match:
+            continue
+        video_id = match.group(1)
+        if video_id not in seen:
+            ids.append(video_id)
+            seen.add(video_id)
+    return ids
+
+
+def local_playlist_files(dest_dir: Path) -> list[Path]:
+    files = videos_with_audio(collect_local_videos(dest_dir))
+    files.sort(key=lambda path: path.name.lower())
+    return files
+
+
 def download_height(cfg: dict | None = None) -> int:
     cfg = cfg or load_config()
     return {"1080p": 1080, "720p": 720, "480p": 480}.get(str(cfg.get("resolution") or "1080p"), 1080)
@@ -1099,18 +1369,43 @@ def download_missing_ids(video_ids: list[str], dest_dir: Path) -> None:
 
 def download_url(url: str, dest_dir: Path) -> list[Path]:
     dest_dir.mkdir(parents=True, exist_ok=True)
-    video_ids = list_youtube_ids(url) if is_youtube_url(url) else []
+    saved_ids = load_saved_playlist_ids(dest_dir)
+    if saved_ids and not missing_playlist_ids(dest_dir, saved_ids):
+        files = ordered_playlist_files(dest_dir, saved_ids)
+        log_line(f"Using {len(files)} downloaded video(s) with audio from {dest_dir}.")
+        write_status(state="preparing", message=f"Using {len(files)} downloaded videos...")
+        return require_audio(files)
+    video_ids = saved_ids
+    if not video_ids:
+        named_ids = ids_from_download_names(dest_dir)
+        if named_ids and not missing_playlist_ids(dest_dir, named_ids):
+            save_playlist_ids(dest_dir, named_ids)
+            files = ordered_playlist_files(dest_dir, named_ids)
+            log_line(f"Using {len(files)} downloaded video(s) with audio from {dest_dir}.")
+            write_status(state="preparing", message=f"Using {len(files)} downloaded videos...")
+            return require_audio(files)
+    if not video_ids and is_youtube_url(url):
+        write_status(state="preparing", message="Checking playlist for missing videos...")
+        video_ids = list_youtube_ids(url)
+        if video_ids:
+            save_playlist_ids(dest_dir, video_ids)
     expected = len(video_ids) if video_ids else 1
     purge_silent_videos(dest_dir)
     if video_ids and not missing_playlist_ids(dest_dir, video_ids):
         files = ordered_playlist_files(dest_dir, video_ids)
-        log_line(f"Using {len(files)} saved video(s) with audio from {dest_dir}.")
+        save_playlist_ids(dest_dir, video_ids)
+        log_line(f"Using {len(files)} downloaded video(s) with audio from {dest_dir}.")
+        write_status(state="preparing", message=f"Using {len(files)} downloaded videos...")
         return require_audio(files)
-    existing = videos_with_audio(collect_local_videos(dest_dir))
+    existing = local_playlist_files(dest_dir)
     if not video_ids and existing:
-        log_line(f"Using {len(existing)} saved video(s) with audio from {dest_dir}.")
+        log_line(f"Using {len(existing)} downloaded video(s) with audio from {dest_dir}.")
+        write_status(state="preparing", message=f"Using {len(existing)} downloaded videos...")
         return require_audio(existing)
-    log_line(f"Downloading playlist: {url}")
+    if video_ids:
+        log_line(f"Downloading missing playlist videos: {url}")
+    else:
+        log_line(f"Downloading playlist: {url}")
     write_status(state="downloading", message=f"Downloading playlist videos with audio to {video_library()}...")
     last_code = 1
     if video_ids:
@@ -1151,6 +1446,7 @@ def download_url(url: str, dest_dir: Path) -> list[Path]:
             raise RuntimeError(
                 f"Only {len(files)} of {expected} playlist videos downloaded with audio. Press GO LIVE 24/7 again."
             )
+        save_playlist_ids(dest_dir, video_ids)
         return require_audio(files)
     files = videos_with_audio(collect_local_videos(dest_dir))
     if len(files) < expected:
@@ -1210,6 +1506,91 @@ def ready_name(index: int, source: Path) -> str:
     return f"{index:03d}_{slug(source.stem)}.mp4"
 
 
+def stream_fps(value: str | None) -> float:
+    text = str(value or "0/1")
+    if "/" in text:
+        left, _, right = text.partition("/")
+        try:
+            denom = float(right or 1)
+            return float(left or 0) / denom if denom else 0.0
+        except ValueError:
+            return 0.0
+    try:
+        return float(text)
+    except ValueError:
+        return 0.0
+
+
+def preferred_encoder() -> str:
+    global ENCODER_CACHE
+    if ENCODER_CACHE:
+        return ENCODER_CACHE
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg:
+        ENCODER_CACHE = "libx264"
+        return ENCODER_CACHE
+    for name in ("h264_nvenc", "h264_qsv", "h264_amf"):
+        result = subprocess.run(
+            [
+                str(ffmpeg),
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=black:s=128x128:d=0.2",
+                "-c:v",
+                name,
+                "-f",
+                "null",
+                "NUL",
+            ],
+            capture_output=True,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        if result.returncode == 0:
+            ENCODER_CACHE = name
+            log_line(f"Using {name} to prepare videos.")
+            return name
+    ENCODER_CACHE = "libx264"
+    return ENCODER_CACHE
+
+
+def source_matches_live(source: Path, cfg: dict) -> bool:
+    preset = RESOLUTIONS.get(str(cfg.get("resolution") or "1080p"), RESOLUTIONS["1080p"])
+    fps = int(cfg.get("fps") or 30)
+    info = media_info(source)
+    video = info.get("video") or {}
+    audio = info.get("audio") or {}
+    if video.get("codec_name") != "h264" or audio.get("codec_name") != "aac":
+        return False
+    if int(video.get("width") or 0) != int(preset["w"]) or int(video.get("height") or 0) != int(preset["h"]):
+        return False
+    if str(video.get("pix_fmt") or "") not in {"yuv420p", "yuvj420p"}:
+        return False
+    if abs(stream_fps(video.get("avg_frame_rate") or video.get("r_frame_rate")) - fps) > 0.2:
+        return False
+    if int(audio.get("sample_rate") or 0) != 44100 or int(audio.get("channels") or 0) != 2:
+        return False
+    return file_has_live_gop(source)
+
+
+def run_ffmpeg(cmd: list[str], source_name: str) -> None:
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=CREATE_NO_WINDOW)
+    track_child(proc.pid)
+    try:
+        while proc.poll() is None:
+            if stop_requested():
+                kill_pid(proc.pid, tree=True, names=("ffmpeg.exe",))
+                raise RuntimeError("Stopped")
+            time.sleep(0.3)
+        if proc.returncode != 0:
+            raise RuntimeError(f"Failed to prepare video: {source_name}")
+    finally:
+        untrack_child(proc.pid)
+
+
 def normalize_video(source: Path, dest: Path, cfg: dict) -> None:
     ffmpeg = find_ffmpeg()
     if not ffmpeg:
@@ -1219,24 +1600,52 @@ def normalize_video(source: Path, dest: Path, cfg: dict) -> None:
     info = media_info(source)
     if info["audio"] is None:
         raise RuntimeError(f"Cannot prepare a silent video: {source.name}")
+    if source_matches_live(source, cfg):
+        run_ffmpeg(
+            [
+                str(ffmpeg),
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                str(source),
+                "-map",
+                "0:v:0",
+                "-map",
+                "0:a:0",
+                "-c",
+                "copy",
+                str(dest),
+            ],
+            source.name,
+        )
+        if not file_has_live_gop(dest):
+            raise RuntimeError(f"Prepared video keyframes are too far apart for YouTube live: {dest.name}")
+        remember_live_gop(dest)
+        return
+    encoder = preferred_encoder()
     vf = (
         f"scale={preset['w']}:{preset['h']}:force_original_aspect_ratio=decrease,"
         f"pad={preset['w']}:{preset['h']}:(ow-iw)/2:(oh-ih)/2,"
         f"fps={fps},format=yuv420p"
     )
-    cmd = [str(ffmpeg), "-y", "-hide_banner", "-loglevel", "error", "-i", str(source)]
-    map_args = ["-map", "0:v:0", "-map", "0:a:0"]
-    cmd += map_args + [
+    cmd = [
+        str(ffmpeg),
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        str(source),
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a:0",
         "-vf",
         vf,
         "-c:v",
-        "libx264",
-        "-preset",
-        "veryfast",
-        "-profile:v",
-        "high",
-        "-pix_fmt",
-        "yuv420p",
+        encoder,
         "-b:v",
         preset["bitrate"],
         "-maxrate",
@@ -1247,8 +1656,12 @@ def normalize_video(source: Path, dest: Path, cfg: dict) -> None:
         str(fps * 2),
         "-keyint_min",
         str(fps * 2),
-        "-sc_threshold",
+        "-force_key_frames",
+        "expr:gte(t,n_forced*2)",
+        "-bf",
         "0",
+        "-pix_fmt",
+        "yuv420p",
         "-af",
         "aresample=async=1:first_pts=0",
         "-c:a",
@@ -1259,59 +1672,85 @@ def normalize_video(source: Path, dest: Path, cfg: dict) -> None:
         "44100",
         "-ac",
         "2",
-        "-movflags",
-        "+faststart",
         str(dest),
     ]
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=CREATE_NO_WINDOW)
-    write_pid(CHILD_PID, proc.pid)
-    try:
-        while proc.poll() is None:
-            if stop_requested():
-                kill_pid(proc.pid, tree=True, names=("ffmpeg.exe",))
-                raise RuntimeError("Stopped")
-            time.sleep(0.4)
-        if proc.returncode != 0:
-            raise RuntimeError(f"Failed to prepare video: {source.name}")
-    finally:
-        clear_pid(CHILD_PID)
+    if encoder == "libx264":
+        cmd[-1:-1] = [
+            "-preset",
+            "ultrafast",
+            "-profile:v",
+            "high",
+            "-sc_threshold",
+            "0",
+            "-x264-params",
+            f"keyint={fps * 2}:min-keyint={fps * 2}:scenecut=0",
+        ]
+    elif encoder == "h264_nvenc":
+        cmd[-1:-1] = ["-preset", "p1", "-tune", "ll", "-profile:v", "high", "-forced-idr", "1", "-strict_gop", "1"]
+    else:
+        cmd[-1:-1] = ["-profile:v", "high"]
+    run_ffmpeg(cmd, source.name)
+    if not file_has_live_gop(dest):
+        raise RuntimeError(f"Prepared video keyframes are too far apart for YouTube live: {dest.name}")
+    remember_live_gop(dest)
+
+
+def prepare_one_ready(index: int, source: Path, dest: Path, cfg: dict, total: int) -> dict:
+    if stop_requested():
+        raise RuntimeError("Stopped")
+    write_status(
+        state="normalizing",
+        message=f"Preparing video {index}/{total}: {source.name}",
+        index=index,
+        total=total,
+        now_playing=source.name,
+    )
+    log_line(f"Preparing {index}/{total}: {source}")
+    needs_build = True
+    if dest.exists() and dest.stat().st_mtime >= source.stat().st_mtime and dest.stat().st_size > 0:
+        needs_build = False
+        if not file_has_audio(dest):
+            needs_build = True
+    if dest.exists() and not cached_live_gop(dest) and not file_has_live_gop(dest):
+        needs_build = True
+    if needs_build:
+        normalize_video(source, dest, cfg)
+    info = media_info(dest)
+    if info["audio"] is None:
+        raise RuntimeError(f"Prepared video has no audio: {dest.name}")
+    if not cached_live_gop(dest):
+        if not file_has_live_gop(dest):
+            raise RuntimeError(f"Prepared video keyframes are too far apart for YouTube live: {dest.name}")
+        remember_live_gop(dest)
+    remember_real_audio(dest)
+    return {
+        "path": dest,
+        "title": source.stem,
+        "duration": max(info["duration"], 0.1),
+    }
 
 
 def prepare_ready_files(sources: list[Path], cfg: dict, work_id: str) -> list[dict]:
     ready_dir = ready_root(cfg) / work_id
     ready_dir.mkdir(parents=True, exist_ok=True)
-    prepared = []
     total = len(sources)
+    jobs = []
     for index, source in enumerate(sources, start=1):
-        if stop_requested():
-            raise RuntimeError("Stopped")
-        dest = ready_dir / ready_name(index, source)
-        write_status(
-            state="normalizing",
-            message=f"Preparing video {index}/{total}: {source.name}",
-            index=index,
-            total=total,
-            now_playing=source.name,
-        )
-        log_line(f"Preparing {index}/{total}: {source}")
-        needs_build = True
-        if dest.exists() and dest.stat().st_mtime >= source.stat().st_mtime and dest.stat().st_size > 0:
-            needs_build = False
-            if not file_has_real_audio(dest):
-                needs_build = True
-        if needs_build:
-            normalize_video(source, dest, cfg)
-        info = media_info(dest)
-        if info["audio"] is None or not file_has_real_audio(dest):
-            raise RuntimeError(f"Prepared video has no audio: {dest.name}")
-        prepared.append(
-            {
-                "path": dest,
-                "title": source.stem,
-                "duration": max(info["duration"], 0.1),
-            }
-        )
-    return prepared
+        jobs.append((index, source, ready_dir / ready_name(index, source)))
+    prepared: list[dict | None] = [None] * total
+    workers = min(NORMALIZE_WORKERS, total) or 1
+    log_line(f"Preparing {total} video(s) with {workers} at a time.")
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {
+            pool.submit(prepare_one_ready, index, source, dest, cfg, total): index
+            for index, source, dest in jobs
+        }
+        for future in as_completed(futures):
+            if stop_requested():
+                raise RuntimeError("Stopped")
+            index = futures[future]
+            prepared[index - 1] = future.result()
+    return [item for item in prepared if item is not None]
 
 
 def write_concat_file(prepared: list[dict], work_id: str) -> Path:
@@ -1381,36 +1820,77 @@ def stream_loop(prepared: list[dict], concat_path: Path, cfg: dict, local_out: s
         "no_duration_filesize",
         output,
     ]
+    live_message = (
+        "Sending to YouTube — looping until you press STOP. "
+        "YouTube can still end the live for copyright. Check YouTube Studio."
+    )
     write_status(
         state="live",
-        message="LIVE 24/7 — looping playlist until you press STOP",
+        message=live_message,
         live_since=utc_now(),
         total=len(prepared),
         error="",
     )
     log_line("Stream started. Looping until STOP.")
     backoff = 3
+    stream_key = extract_stream_key(str(cfg.get("stream_key") or ""))
     while not stop_requested():
         log_path = LOGS / "ffmpeg-live.log"
         with log_path.open("a", encoding="utf-8", errors="ignore") as log:
             log.write("\n$ ffmpeg loop start\n")
-            proc = subprocess.Popen(
-                cmd,
-                stdout=log,
-                stderr=subprocess.STDOUT,
-                creationflags=CREATE_NO_WINDOW,
-            )
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        last_frame = {"at": time.time()}
+
+        def pump_log() -> None:
+            if proc.stdout is None:
+                return
+            buf = b""
+            with log_path.open("a", encoding="utf-8", errors="ignore") as log:
+                while True:
+                    chunk = proc.stdout.read(256)
+                    if not chunk:
+                        break
+                    buf += chunk
+                    while True:
+                        newline = buf.find(b"\n")
+                        carriage = buf.find(b"\r")
+                        cuts = [index for index in (newline, carriage) if index >= 0]
+                        if not cuts:
+                            break
+                        index = min(cuts)
+                        raw, buf = buf[:index], buf[index + 1 :]
+                        line = redact_text(raw.decode("utf-8", "ignore"), stream_key)
+                        if "frame=" in line or "bitrate=" in line:
+                            last_frame["at"] = time.time()
+                        log.write(line + "\n")
+                        log.flush()
+                if buf:
+                    line = redact_text(buf.decode("utf-8", "ignore"), stream_key)
+                    if "frame=" in line or "bitrate=" in line:
+                        last_frame["at"] = time.time()
+                    log.write(line + "\n")
+
+        threading.Thread(target=pump_log, daemon=True).start()
         write_pid(FFMPEG_PID, proc.pid)
         started = time.time()
         while proc.poll() is None:
             if stop_requested():
                 kill_pid(proc.pid, tree=True, names=("ffmpeg.exe",))
                 break
+            if time.time() - last_frame["at"] > 25:
+                log_line("YouTube stopped receiving video. Reconnecting...")
+                kill_pid(proc.pid, tree=True, names=("ffmpeg.exe",))
+                break
             elapsed = time.time() - started
             index, title = now_playing_at(prepared, elapsed)
             write_status(
                 state="live",
-                message="LIVE 24/7 — looping playlist until you press STOP",
+                message=live_message,
                 now_playing=title,
                 index=index,
                 total=len(prepared),
@@ -1435,8 +1915,56 @@ def stream_loop(prepared: list[dict], concat_path: Path, cfg: dict, local_out: s
         clear_pid(FFMPEG_PID)
 
 
-def run_engine(local_out: str | None = None) -> int:
+def current_work_id(cfg: dict) -> str:
+    playlist = str(cfg.get("playlist") or "").strip()
+    preset = RESOLUTIONS.get(str(cfg.get("resolution") or "1080p"), RESOLUTIONS["1080p"])
+    return playlist_id(
+        playlist + "|" + str(cfg.get("resolution") or "1080p") + "|" + str(preset["bitrate"]) + "|gop2-idr"
+    )
+
+
+def load_prepared_files(cfg: dict) -> list[dict]:
+    work_id = current_work_id(cfg)
+    ready_dir = ready_root(cfg) / work_id
+    concat_path = ready_dir / "playlist.ffconcat"
+    if not concat_path.exists():
+        return []
+    files = sorted(
+        [path for path in ready_dir.glob("*.mp4") if path.is_file() and path.stat().st_size > 0],
+        key=lambda path: path.name.lower(),
+    )
+    prepared = []
+    for path in files:
+        info = media_info(path)
+        if info["audio"] is None:
+            return []
+        if not cached_live_gop(path):
+            return []
+        prepared.append(
+            {
+                "path": path,
+                "title": path.stem,
+                "duration": max(info["duration"], 0.1),
+            }
+        )
+    return prepared
+
+
+def videos_are_ready(cfg: dict | None = None) -> bool:
+    cfg = cfg or load_config()
+    if not str(cfg.get("playlist") or "").strip():
+        return False
+    ready_dir = ready_root(cfg) / current_work_id(cfg)
+    concat_path = ready_dir / "playlist.ffconcat"
+    if not concat_path.exists():
+        return False
+    files = [path for path in ready_dir.glob("*.mp4") if path.is_file() and path.stat().st_size > 0]
+    return bool(files) and all(cached_live_gop(path) for path in files)
+
+
+def run_engine(local_out: str | None = None, prepare_only: bool = False) -> int:
     ensure_dirs()
+    redact_log_files()
     write_pid(ENGINE_PID, os.getpid())
     cfg = load_config()
     try:
@@ -1447,19 +1975,33 @@ def run_engine(local_out: str | None = None) -> int:
         playlist = str(cfg.get("playlist") or "").strip()
         if not playlist:
             raise RuntimeError("No playlist saved. Open the software and paste a playlist.")
-        if not local_out and not extract_stream_key(str(cfg.get("stream_key") or "")):
+        if not prepare_only and not local_out and not extract_stream_key(str(cfg.get("stream_key") or "")):
             raise RuntimeError("No YouTube stream key saved.")
         library = ensure_video_library(cfg)
-        write_status(state="preparing", message="Reading playlist...", error="", started_at=utc_now())
-        log_line(f"Engine starting. Video folder: {library}")
-        sources = resolve_playlist(playlist)
-        log_line(f"Playlist resolved: {len(sources)} video(s).")
-        preset = RESOLUTIONS.get(str(cfg.get("resolution") or "1080p"), RESOLUTIONS["1080p"])
-        work_id = playlist_id(
-            playlist + "|" + str(cfg.get("resolution") or "1080p") + "|" + str(preset["bitrate"])
-        )
-        prepared = prepare_ready_files(sources, cfg, work_id)
-        concat_path = write_concat_file(prepared, work_id)
+        work_id = current_work_id(cfg)
+        if prepare_only:
+            write_status(state="preparing", message="Reading downloaded videos...", error="", started_at=utc_now())
+            log_line(f"Preparing videos. Video folder: {library}")
+            sources = resolve_playlist(playlist)
+            log_line(f"Using {len(sources)} downloaded video(s).")
+            prepared = prepare_ready_files(sources, cfg, work_id)
+            write_concat_file(prepared, work_id)
+            write_status(
+                state="ready",
+                message="Videos ready. Press GO LIVE 24/7.",
+                now_playing="",
+                index=len(prepared),
+                total=len(prepared),
+                error="",
+                live_since="",
+            )
+            log_line(f"Videos ready: {len(prepared)}.")
+            return 0
+        prepared = load_prepared_files(cfg)
+        if not prepared:
+            raise RuntimeError("Prepare videos first. Press PREPARE VIDEOS.")
+        concat_path = ready_root(cfg) / work_id / "playlist.ffconcat"
+        log_line(f"Going live with {len(prepared)} prepared video(s).")
         stream_loop(prepared, concat_path, cfg, local_out=local_out)
         write_status(state="idle", message="Live stopped", now_playing="", live_since="")
         log_line("Engine stopped.")
@@ -1535,21 +2077,51 @@ def install_startup_task() -> None:
         if fallback.returncode != 0:
             detail = (fallback.stderr or result.stderr or result.stdout or "unknown error").strip().splitlines()
             log_line("Scheduled watchdog task was not created: " + (detail[-1] if detail else "unknown error"))
+    cleanup_legacy_watchdogs()
+
+
+def cleanup_legacy_watchdogs() -> None:
     startup = Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
     if startup.exists():
+        for name in ("DreCashLiveWatchdog.bat", "LiveCreatorWatchdog.bat"):
+            path = startup / name
+            if path.exists():
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+    if not frozen():
+        return
+    try:
+        result = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                "Get-CimInstance Win32_Process -Filter \"Name='pythonw.exe' OR Name='python.exe'\" | "
+                "Where-Object { $_.CommandLine -like '*watchdog.py*' } | "
+                "Select-Object -ExpandProperty ProcessId",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="ignore",
+            creationflags=CREATE_NO_WINDOW,
+        )
+    except OSError:
+        return
+    for line in (result.stdout or "").splitlines():
         try:
-            start_line = f'start "" "{launcher}" --watchdog' if launcher.suffix.lower() != ".bat" else f'start "" "{launcher}"'
-            (startup / "LiveCreatorWatchdog.bat").write_text(
-                "@echo off\r\n"
-                f"{start_line}\r\n",
-                encoding="utf-8",
-            )
-        except OSError as exc:
-            log_line(f"Startup folder watchdog was not created: {exc}")
+            pid = int(line.strip())
+        except ValueError:
+            continue
+        if pid > 0 and pid != os.getpid():
+            kill_pid(pid, tree=True)
 
 
 def start_watchdog() -> None:
     ensure_dirs()
+    cleanup_legacy_watchdogs()
     if process_alive(read_pid(WATCHDOG_PID), helper_names()):
         return
     log_handle = (LOGS / "watchdog.log").open("a", encoding="utf-8")
@@ -1582,11 +2154,11 @@ def acquire_start_lock() -> bool:
         return False
 
 
-def start_supervisor(user_start: bool = True) -> None:
+def start_supervisor(user_start: bool = True, prepare_only: bool = False) -> None:
     ensure_dirs()
     if is_live_running():
         if user_start:
-            raise RuntimeError("Live is already running.")
+            raise RuntimeError("Live is already running." if not prepare_only else "Videos are already being prepared.")
         return
     if not user_start and (stop_requested() or not live_wanted()):
         return
@@ -1616,12 +2188,18 @@ def start_supervisor(user_start: bool = True) -> None:
             return
     try:
         if user_start:
-            set_wanted(True)
             clear_stop_flag()
-            install_startup_task()
+            if prepare_only:
+                set_prepare(True)
+                set_wanted(False)
+            else:
+                set_prepare(False)
+                set_wanted(True)
+                install_startup_task()
         elif stop_requested() or not live_wanted():
             return
-        start_watchdog()
+        if not prepare_only:
+            start_watchdog()
         log_handle = (LOGS / "supervisor.log").open("a", encoding="utf-8")
         try:
             subprocess.Popen(
@@ -1660,7 +2238,7 @@ def main(argv: list[str]) -> int:
         idx = argv.index("--local-out")
         if idx + 1 < len(argv):
             local_out = argv[idx + 1]
-    return run_engine(local_out=local_out)
+    return run_engine(local_out=local_out, prepare_only="--prepare" in argv)
 
 
 if __name__ == "__main__":

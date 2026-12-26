@@ -45,6 +45,7 @@ type StatusPayload = {
   total: number
   uptime_sec: number
   error: string
+  prepared?: boolean
 }
 
 type BootstrapPayload = {
@@ -52,6 +53,8 @@ type BootstrapPayload = {
   description: string
   playlist: string
   stream_key: string
+  has_stream_key?: boolean
+  stream_key_masked?: string
   resolution: Quality
   video_dir: string
   ffmpeg: boolean
@@ -93,10 +96,12 @@ const dialogs = {
   key: { title: 'Stream key needed', message: 'Paste your YouTube stream key.' },
   ffmpeg: { title: 'FFmpeg missing', message: 'FFmpeg was not found. Reinstall 24/7 Live Creator.' },
   already: { title: 'Already live', message: 'The 24/7 live is already running.' },
+  prepare: { title: 'Prepare videos first', message: 'Press PREPARE VIDEOS and wait until the videos are ready.' },
   start: { title: 'Could not start', message: 'The live could not start.' },
   reset: { title: 'Reset creator confirmation', message: 'Stop the live and delete downloaded and prepared video files in the video folder?', detail: 'Your stream key and video folder stay saved. Original videos in folders you picked are not deleted.' },
   resetFailed: { title: 'Reset failed', message: 'The working files could not be deleted. Close any programs using them and try again.' },
   clipboard: { title: 'Could not copy', message: 'Clipboard access is unavailable. Select the text and copy it manually.' },
+  copyright: { title: 'YouTube copyright alert', message: 'YouTube can end this live for copyright even while this app still shows LIVE. Only stream videos you own or have rights to use. If the public live disappears, check YouTube Studio. This app cannot see YouTube copyright actions.' },
 }
 type DialogName = keyof typeof dialogs
 
@@ -175,10 +180,11 @@ export default function App() {
   const [description, setDescription] = useState(defaultDescription)
   const [source, setSource] = useState('')
   const [key, setKey] = useState('')
+  const [savedKey, setSavedKey] = useState(false)
   const [showKey, setShowKey] = useState(false)
   const [quality, setQuality] = useState<Quality>('1080p')
   const [videoDir, setVideoDir] = useState('')
-  const [appVersion, setAppVersion] = useState('1.3.0')
+  const [appVersion, setAppVersion] = useState('1.3.2')
   const [update, setUpdate] = useState<UpdatePayload | null>(null)
   const [updateState, setUpdateState] = useState<'idle' | 'downloading' | 'saved' | 'installing' | 'error'>('idle')
   const [updatePath, setUpdatePath] = useState('')
@@ -190,6 +196,7 @@ export default function App() {
   const [total, setTotal] = useState(0)
   const [uptimeSec, setUptimeSec] = useState(0)
   const [statusMessage, setStatusMessage] = useState('')
+  const [prepared, setPrepared] = useState(false)
   const [nowPlaying, setNowPlaying] = useState('')
   const [resetMessage, setResetMessage] = useState('')
   const [copied, setCopied] = useState('')
@@ -210,8 +217,9 @@ export default function App() {
   const statusLabel = phase === 'STOPPED' ? 'OFF' : phase
   const sourceLines = source.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
   const hasSource = sourceLines.length > 0
-  const hasKey = key.trim().length > 0
-  const missing = !hasSource ? 'Add a video source' : !hasKey ? 'Add a stream key' : ''
+  const hasKey = key.trim().length > 0 || savedKey
+  const liveReady = prepared && hasKey && !active
+  const missing = !hasSource ? 'Add a video source' : !prepared ? 'Prepare videos first' : !hasKey ? 'Add a stream key' : ''
 
   function applyStatus(status: StatusPayload) {
     setPhase(status.phase)
@@ -220,6 +228,7 @@ export default function App() {
     setUptimeSec(status.uptime_sec || 0)
     setStatusMessage(status.message || '')
     setNowPlaying(status.now_playing || '')
+    setPrepared(Boolean(status.prepared))
   }
 
   function formPayload() {
@@ -245,10 +254,11 @@ export default function App() {
         setTitle(data.title || defaultTitle)
         setDescription(data.description || defaultDescription)
         setSource(data.playlist || '')
-        setKey(data.stream_key || '')
+        setKey('')
+        setSavedKey(Boolean(data.has_stream_key || data.stream_key))
         setQuality(data.resolution in qualities ? data.resolution : '1080p')
         setVideoDir(data.video_dir || '')
-        setAppVersion(data.version || '1.3.0')
+        setAppVersion(data.version || '1.3.2')
         setRunQuality(data.resolution in qualities ? data.resolution : '1080p')
         applyStatus(data.status)
         setReady(true)
@@ -406,12 +416,51 @@ export default function App() {
     }
   }
 
+  async function prepareVideos() {
+    if (active) return setDialog('already')
+    if (!hasSource) {
+      nextFocus.current = 'source'
+      return setDialog('playlist')
+    }
+    try {
+      await saveForm()
+      const status = await api<StatusPayload>('/api/prepare', formPayload())
+      setRunQuality(quality)
+      setResetMessage('')
+      applyStatus(status)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'The videos could not be prepared.'
+      if (message.toLowerCase().includes('ffmpeg')) setDialog('ffmpeg')
+      else if (message.toLowerCase().includes('already')) setDialog('already')
+      else {
+        setDialogMessage(message)
+        setDialog('start')
+        setPhase('ERROR')
+      }
+    }
+  }
+
   async function start() {
     if (active) return setDialog('already')
     if (!hasSource) {
       nextFocus.current = 'source'
       return setDialog('playlist')
     }
+    if (!prepared) return setDialog('prepare')
+    if (!hasKey) {
+      nextFocus.current = 'key'
+      return setDialog('key')
+    }
+    setDialog('copyright')
+  }
+
+  async function startLive() {
+    if (active) return setDialog('already')
+    if (!hasSource) {
+      nextFocus.current = 'source'
+      return setDialog('playlist')
+    }
+    if (!prepared) return setDialog('prepare')
     if (!hasKey) {
       nextFocus.current = 'key'
       return setDialog('key')
@@ -425,6 +474,7 @@ export default function App() {
     } catch (error) {
       const message = error instanceof Error ? error.message : 'The live could not start.'
       if (message.toLowerCase().includes('ffmpeg')) setDialog('ffmpeg')
+      else if (message.toLowerCase().includes('prepare')) setDialog('prepare')
       else if (message.toLowerCase().includes('already')) setDialog('already')
       else {
         setDialogMessage(message)
@@ -447,11 +497,12 @@ export default function App() {
 
   async function reset() {
     try {
-      const result = await api<{ deleted: number; title: string; description: string; playlist: string; stream_key: string; resolution: Quality; video_dir: string; status: StatusPayload }>('/api/reset', {})
+      const result = await api<{ deleted: number; title: string; description: string; playlist: string; stream_key: string; has_stream_key?: boolean; resolution: Quality; video_dir: string; status: StatusPayload }>('/api/reset', {})
       setTitle(result.title || defaultTitle)
       setDescription(result.description || defaultDescription)
       setSource(result.playlist || '')
-      setKey(result.stream_key || '')
+      setKey('')
+      setSavedKey(Boolean(result.has_stream_key || result.stream_key))
       setQuality(result.resolution in qualities ? result.resolution : '1080p')
       setVideoDir(result.video_dir || videoDir)
       setPickerMessage('')
@@ -498,20 +549,22 @@ export default function App() {
     : phase === 'STOPPING' ? 'Stopping the live…'
     : phase === 'STOPPED' ? 'Live stopped'
     : phase === 'ERROR' ? (statusMessage || 'The live hit an error.')
+    : prepared ? (statusMessage || 'Videos ready. Press GO LIVE 24/7.')
     : 'Not live'
   const progress = phase === 'LIVE' ? 'Now playing · Playlist looping'
     : phase === 'RECONNECTING' ? 'Retrying connection'
     : phase === 'STOPPED' ? 'Live is off'
     : phase === 'ERROR' ? 'Fix the problem and try again.'
     : active ? phase
-    : total ? `${total} videos ready`
-    : missing || 'Ready'
+    : prepared ? `${total || 0} videos ready`
+    : missing || 'Prepare videos first'
   const statusHelp = resetMessage || (phase === 'RECONNECTING' ? 'The playlist resumes automatically when the connection returns.'
-    : phase === 'LIVE' ? 'Close this window and the live keeps going.'
-    : preparing ? 'First run can take a while while videos are prepared.'
-    : phase === 'STOPPED' ? 'The playlist is ready to start again.'
+    : phase === 'LIVE' ? 'This app stays LIVE while video is sending. YouTube can still end the live for copyright. Check YouTube Studio.'
+    : preparing ? 'PREPARE VIDEOS downloads and prepares the files. GO LIVE starts the stream.'
+    : prepared ? 'Videos are ready. Press GO LIVE 24/7 to start the stream.'
+    : phase === 'STOPPED' ? 'Press GO LIVE 24/7 to start again, or PREPARE VIDEOS if the playlist changed.'
     : phase === 'ERROR' ? (statusMessage || 'Silent videos are rejected.')
-    : 'Closing this window does not stop the live.')
+    : 'Press PREPARE VIDEOS first, then GO LIVE 24/7.')
 
   return (
     <main className="relative isolate flex min-h-dvh flex-col bg-[radial-gradient(ellipse_at_50%_0%,#302414_0%,#15120e_42%,#0b0a09_86%)]">
@@ -521,6 +574,7 @@ export default function App() {
             <div className="pywebview-drag-region flex min-h-10 flex-1 items-center gap-2.5 text-sm font-medium text-soft">
               <Logo compact/>
               24/7 Live Creator
+              <span className="rounded-sm border border-[#514528] bg-[#282013] px-1.5 py-0.5 font-mono text-xs font-semibold tracking-[.08em] text-signal">v{appVersion}</span>
             </div>
             <div className="flex text-soft">
               {([
@@ -544,7 +598,7 @@ export default function App() {
                 <Logo/>
                 <div className="min-w-0">
                   <h1 className="font-display text-[44px] leading-[.89] font-extrabold tracking-[.015em] sm:text-[65px]">LIVE CREATOR</h1>
-                  <p className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-sm font-medium text-soft"><span className="text-signal">YOUTUBE 24/7</span><span aria-hidden="true">·</span><span>PASTE A PLAYLIST</span><span aria-hidden="true">·</span><span>LOOP UNTIL STOP</span></p>
+                  <p className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-sm font-medium text-soft"><span className="text-signal">VERSION {appVersion}</span><span aria-hidden="true">·</span><span className="text-signal">YOUTUBE 24/7</span><span aria-hidden="true">·</span><span>PASTE A PLAYLIST</span><span aria-hidden="true">·</span><span>LOOP UNTIL STOP</span></p>
                 </div>
               </div>
               <div className={`flex min-w-[128px] flex-col gap-1 rounded-xl border px-3.5 py-2 shadow-[0_4px_10px_#0003,inset_0_1px_0_#ffffff09] ${phase === 'ERROR' ? 'border-[#743838] bg-[#241315] text-danger' : active ? 'border-[#796124] bg-[#292110] text-signal' : 'border-[#524737] bg-[#1a1711] text-ink'}`}>
@@ -573,6 +627,10 @@ export default function App() {
                 <button type="button" disabled={updateState === 'downloading' || updateState === 'installing'} className={`${mono} inline-flex min-h-11 items-center gap-1.5 rounded-[8px] border border-[#ffe179] bg-linear-to-b from-[#ffe378] to-[#ffc927] px-3.5 text-[#1a1304] disabled:cursor-not-allowed disabled:opacity-70`} onClick={installUpdate}>{updateState === 'installing' ? 'INSTALLING…' : updateState === 'downloading' ? 'DOWNLOADING…' : 'UPDATE NOW'}</button>
               </section>
             )}
+            <section aria-label="YouTube copyright alert" className="rounded-xl border border-[#796124] bg-[#292110] px-4 py-3">
+              <p className="font-semibold text-signal">YouTube copyright alert</p>
+              <p className="mt-1 text-sm text-soft">YouTube can end this live for copyright even if this app still shows LIVE. Only stream videos you own or have rights to use. If the public live disappears, check YouTube Studio.</p>
+            </section>
             <section aria-label="Live status and controls" className={`relative flex flex-wrap items-center justify-between gap-x-4 gap-y-3 rounded-xl border bg-[linear-gradient(105deg,#282113,#191712_47%,#181714)] py-3 pr-4 pl-5 before:absolute before:inset-y-4 before:left-0 before:w-[3px] before:rounded-r ${phase === 'ERROR' ? 'border-[#743838] before:bg-danger' : 'border-[#5a471f] before:bg-signal'}`}>
               <div className="min-w-0 flex-1 basis-60">
                 <p role="status" className={`wrap-break-word text-[23px] leading-tight font-semibold tracking-[-.035em] ${phase === 'ERROR' ? 'text-danger' : ''}`}>{mainLine}</p>
@@ -580,7 +638,8 @@ export default function App() {
                 <p className="mt-1.5 flex items-start gap-1.5 text-sm text-soft"><Icon name="info" className="mt-0.5 size-[15px]"/>{statusHelp}</p>
               </div>
               <div className="flex flex-wrap gap-2">
-                <button type="button" disabled={active} onClick={start} className={`${mono} inline-flex min-h-11 items-center gap-1.5 rounded-[8px] border border-[#ffe179] bg-linear-to-b from-[#ffe378] to-[#ffc927] px-3.5 text-[#1a1304] shadow-[0_3px_12px_#ffc42d28,inset_0_1px_0_#fff8] hover:from-[#fff0aa] focus-visible:outline-signal disabled:cursor-not-allowed disabled:border-[#514529] disabled:from-[#302819] disabled:to-[#302819] disabled:text-[#c5b387] disabled:shadow-none`}><Icon name="play"/>GO LIVE 24/7</button>
+                <button type="button" disabled={active} onClick={prepareVideos} className={button}><Icon name="film"/>PREPARE VIDEOS</button>
+                <button type="button" disabled={active} onClick={start} className={`${mono} inline-flex min-h-11 items-center gap-1.5 rounded-[8px] border px-3.5 disabled:cursor-not-allowed disabled:border-[#514529] disabled:from-[#302819] disabled:to-[#302819] disabled:text-[#c5b387] disabled:shadow-none ${liveReady ? 'border-[#8dffb0] bg-linear-to-b from-[#6dff9a] to-[#1fbf57] text-[#06210f] shadow-[0_3px_12px_#1fbf5740,inset_0_1px_0_#ffffff88] hover:from-[#8dffb0] focus-visible:outline-[#6dff9a]' : 'border-[#ffe179] bg-linear-to-b from-[#ffe378] to-[#ffc927] text-[#1a1304] shadow-[0_3px_12px_#ffc42d28,inset_0_1px_0_#fff8] hover:from-[#fff0aa] focus-visible:outline-signal'}`}><Icon name="play"/>GO LIVE 24/7</button>
                 <button type="button" onClick={stop} className={button}><Icon name="stop"/>STOP</button>
                 <button type="button" onClick={() => setDialog('reset')} className={`${button} border-[#53362e] from-[#2b201b] to-[#241b17] text-danger hover:border-danger`}><Icon name="reset"/>RESET</button>
               </div>
@@ -656,7 +715,7 @@ export default function App() {
                 <div className="flex items-center gap-2">
                   <div className="relative min-w-0 grow">
                     <Icon name="lock" className="pointer-events-none absolute top-1/2 left-3.5 size-4 -translate-y-1/2 text-soft"/>
-                    <input ref={keyField} aria-label="YouTube stream key" aria-describedby="key-help" className={`${field} h-11 pl-10`} type={showKey ? 'text' : 'password'} autoComplete="off" spellCheck={false} placeholder="Paste your YouTube stream key" value={key} onChange={(event) => setKey(event.target.value)}/>
+                    <input ref={keyField} aria-label="YouTube stream key" aria-describedby="key-help" className={`${field} h-11 pl-10`} type={showKey ? 'text' : 'password'} autoComplete="off" spellCheck={false} placeholder={savedKey ? 'Stream key saved. Paste a new key to replace it.' : 'Paste your YouTube stream key'} value={key} onChange={(event) => { setKey(event.target.value); if (event.target.value.trim()) setSavedKey(true) }}/>
                   </div>
                   <button className={`${button} aria-pressed:border-[#796124] aria-pressed:text-signal`} aria-pressed={showKey} onClick={() => setShowKey(!showKey)}><Icon name="eye"/>{showKey ? 'HIDE' : 'SHOW'}</button>
                 </div>
@@ -699,12 +758,13 @@ export default function App() {
 
       <dialog ref={modal} aria-labelledby="dialog-heading" aria-describedby="dialog-message" onClose={closeDialog} className="m-auto w-[calc(100%-2rem)] max-w-[440px] rounded-xl border border-line bg-panel p-6 text-ink shadow-2xl backdrop:bg-black/75">
         {dialog && <div>
-          <Icon name={dialog === 'reset' ? 'reset' : 'info'} className={`mb-3 size-6 ${dialog === 'reset' || dialog === 'start' || dialog === 'resetFailed' ? 'text-danger' : 'text-signal'}`}/>
+          <Icon name={dialog === 'reset' ? 'reset' : 'info'} className={`mb-3 size-6 ${dialog === 'reset' || dialog === 'start' || dialog === 'resetFailed' || dialog === 'copyright' ? 'text-danger' : 'text-signal'}`}/>
           <h2 id="dialog-heading" className="font-display text-3xl leading-tight font-bold">{dialogs[dialog].title}</h2>
           <div id="dialog-message" className="mt-2 space-y-2 text-sm leading-relaxed text-soft"><p>{dialogMessage && (dialog === 'start' || dialog === 'resetFailed') ? dialogMessage : dialogs[dialog].message}</p>{'detail' in dialogs[dialog] && <p>{dialogs.reset.detail}</p>}</div>
           <div className="mt-5 flex flex-wrap justify-end gap-2">
-            <button autoFocus className={button} onClick={() => setDialog(null)}>{dialog === 'reset' ? 'CANCEL' : 'OK'}</button>
+            <button autoFocus className={button} onClick={() => setDialog(null)}>{dialog === 'reset' || dialog === 'copyright' ? 'CANCEL' : 'OK'}</button>
             {dialog === 'reset' && <button className={`${button} border-danger from-[#902d34] to-[#77252a] text-white hover:from-[#a7373e]`} onClick={reset}>RESET CREATOR</button>}
+            {dialog === 'copyright' && <button className={`${button} border-[#ffe179] bg-linear-to-b from-[#ffe378] to-[#ffc927] text-[#1a1304]`} onClick={() => { setDialog(null); void startLive() }}>I OWN THESE VIDEOS, GO LIVE</button>}
           </div>
         </div>}
       </dialog>

@@ -1,6 +1,6 @@
 #define MyAppName "24/7 Live Creator"
 #define MyAppShortName "24-7 Live Creator"
-#define MyAppVersion "1.3.0"
+#define MyAppVersion "1.3.2"
 #define MyAppPublisher "BMTB"
 #define MyAppExeName "LiveCreator.exe"
 
@@ -14,7 +14,7 @@ DefaultGroupName={#MyAppShortName}
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 OutputDir=..\release
-OutputBaseFilename=24-7-Live-Creator-Setup-1.3.0
+OutputBaseFilename=24-7-Live-Creator-Setup-1.3.2
 SetupIconFile=..\assets\app.ico
 WizardImageFile=wizard-large.png
 WizardSmallImageFile=wizard-small.png,wizard-small-2x.png,wizard-small-3x.png
@@ -67,3 +67,4 @@ Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN ""LiveCreatorWatchdog""
 [UninstallDelete]
 Type: files; Name: "{userstartup}\{#MyAppShortName} Watchdog.lnk"
 Type: files; Name: "{userstartup}\LiveCreatorWatchdog.bat"
+Type: files; Name: "{userstartup}\DreCashLiveWatchdog.bat"

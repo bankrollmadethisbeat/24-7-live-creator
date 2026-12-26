@@ -20,7 +20,9 @@ from engine import (
     log_line,
     process_alive,
     launch_command,
+    prepare_requested,
     read_pid,
+    set_prepare,
     set_wanted,
     stop_requested,
     write_pid,
@@ -61,8 +63,9 @@ def main() -> int:
     clear_stop_flag()
     cfg = load_config()
     prevent_sleep = bool(cfg.get("prevent_sleep", True))
-    log_line("Supervisor started. Live stays on until STOP.")
-    write_status(state="preparing", message="Starting 24/7 live...")
+    preparing = prepare_requested()
+    log_line("Supervisor started. Preparing videos." if preparing else "Supervisor started. Live stays on until STOP.")
+    write_status(state="preparing", message="Preparing videos..." if preparing else "Starting 24/7 live...")
     try:
         while not stop_requested():
             if prevent_sleep:
@@ -70,7 +73,7 @@ def main() -> int:
             log_path = LOGS / "engine.log"
             with log_path.open("a", encoding="utf-8") as log:
                 proc = subprocess.Popen(
-                    launch_command("engine"),
+                    launch_command("engine", ["--prepare"] if preparing else None),
                     cwd=str(ROOT),
                     stdout=log,
                     stderr=subprocess.STDOUT,
@@ -92,11 +95,15 @@ def main() -> int:
             if code == 2:
                 log_line("Engine stopped on a setup error. Fix it, then start again.")
                 set_wanted(False)
+                set_prepare(False)
                 break
             log_line(f"Engine exited with code {code}. Restarting in 5 seconds...")
             write_status(state="reconnecting", message="Live helper crashed. Restarting...")
             time.sleep(5)
-        write_status(state="idle", message="Live stopped", now_playing="", live_since="")
+        if preparing and not stop_requested():
+            set_prepare(False)
+        elif not preparing:
+            write_status(state="idle", message="Live stopped", now_playing="", live_since="")
         log_line("Supervisor stopped.")
         return 0
     finally:

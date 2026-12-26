@@ -4,19 +4,19 @@
 
 ## Public install
 
-1. Run `release\24-7-Live-Creator-Setup-1.3.0.exe`.
+1. Run `release\24-7-Live-Creator-Setup-1.3.2.exe`.
 2. Open **24-7 Live Creator** from the Desktop, Start menu, or Windows search.
 3. Edit the live title and description.
 4. Paste a YouTube playlist URL, or choose a folder of videos.
 5. Choose the video folder. Playlist videos download there, and the live plays from that folder.
 6. Paste your YouTube stream key.
-7. Press **GO LIVE 24/7**.
+7. Press **PREPARE VIDEOS**, then **GO LIVE 24/7**.
 
 The default video folder is `Videos\24-7 Live Creator`. Downloads are saved once, matching playback files are prepared in that same folder, and later starts reuse those files. Playlist downloads run several videos at a time and only fetch up to the selected quality.
 
 The live keeps running if you close the window. The installer does not need Python, FFmpeg, or Node.js on the PC.
 
-When the app opens, it checks for a newer release. If one is available, press **UPDATE NOW** to download and install it from the app. After you paste a playlist or choose videos, the app shows the video names and count before **GO LIVE 24/7**. Playlist downloads keep going until every video is saved with audio, including large playlists, then the folder loops.
+When the app opens, it checks for a newer release. If one is available, press **UPDATE NOW** to download and install it from the app. After you paste a playlist or choose videos, the app shows the video names and count. Press **PREPARE VIDEOS** to download and prepare those files. Press **GO LIVE 24/7** after the videos are ready. Playlist downloads keep going until every video is saved with audio, including large playlists, then the folder loops.
 
 GitHub: https://github.com/bankrollmadethisbeat/24-7-live-creator
 Releases: https://github.com/bankrollmadethisbeat/24-7-live-creator/releases
@@ -40,6 +40,8 @@ These two settings keep a 24/7 stream from ending by itself:
 Then copy the Stream key from **Go live → Stream**.
 
 YouTube does not take the title or description from the stream key. Use **Copy title** and **Copy description**, then paste them into the YouTube Studio live page.
+
+YouTube can end a live for copyright even while this app still shows LIVE. Only stream videos you own or have rights to use. If the public live disappears, check YouTube Studio.
 
 ## Keep it running
 
@@ -72,6 +74,6 @@ cd ..
 python build_release.py
 ```
 
-The setup file is written to `release\24-7-Live-Creator-Setup-1.3.0.exe`.
+The setup file is written to `release\24-7-Live-Creator-Setup-1.3.2.exe`.
 
-Publish that installer as a GitHub Release asset named like `24-7-Live-Creator-Setup-1.3.0.exe` so installed copies can find the update.
+Publish that installer as a GitHub Release asset named like `24-7-Live-Creator-Setup-1.3.2.exe` so installed copies can find the update.

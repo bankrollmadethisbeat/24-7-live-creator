@@ -97,7 +97,7 @@ def main() -> int:
     if not iscc:
         raise SystemExit("Inno Setup compiler was not found.")
     run([str(iscc), str(ROOT / "packaging" / "LiveCreator.iss")])
-    setup = RELEASE / "24-7-Live-Creator-Setup-1.3.0.exe"
+    setup = RELEASE / "24-7-Live-Creator-Setup-1.3.2.exe"
     if not setup.exists():
         raise SystemExit("Installer was not created.")
     print(f"Release ready: {setup}")
