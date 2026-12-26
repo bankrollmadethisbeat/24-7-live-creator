@@ -1,0 +1,44 @@
+24/7 Live Creator
+Version 1.1.0
+
+Install
+1. Run 24-7-Live-Creator-Setup-1.1.0.exe.
+2. Open 24-7 Live Creator from the Desktop, Start menu, or Windows search.
+
+Use
+1. Set the YouTube live title and description.
+2. Paste a YouTube playlist URL, or choose a folder or video files.
+3. Choose the video folder. Playlist videos download there, and the live plays from that folder.
+4. Paste your YouTube stream key from YouTube Studio.
+5. Choose 1080p, 720p, or 480p.
+6. Press GO LIVE 24/7.
+
+Updates
+When the app opens, it checks GitHub for a newer version. If an update is available, press DOWNLOAD UPDATE and run the new installer.
+
+Video folder
+- Default folder: Videos\24-7 Live Creator
+- Downloaded videos go in the downloads folder inside it.
+- Prepared playback files go in the ready folder inside it.
+- The live plays the prepared files. Later starts reuse videos already in the folder.
+
+YouTube Studio
+- Auto-start: ON
+- Auto-stop: OFF
+- Copy the title and description into the YouTube live page. The stream key cannot set them.
+
+Keep it running
+- Leave the PC powered on.
+- Closing the window does not stop the live.
+- Stop with STOP in the app, or Start menu > 24-7 Live Creator > Stop Live.
+
+Reset
+RESET deletes downloaded and prepared working files in the video folder. The stream key and video folder stay saved. Original videos in folders you picked are not deleted.
+
+Privacy
+The stream key is stored on this PC in Local AppData. It is not sent anywhere except to YouTube when the live starts.
+
+If YouTube blocks a playlist download, export browser cookies to:
+%LOCALAPPDATA%\LiveCreator\cookies.txt
+
+Only stream videos you own or have rights to use.

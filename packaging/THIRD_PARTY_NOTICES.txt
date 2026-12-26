@@ -1,0 +1,18 @@
+24/7 Live Creator includes third-party software.
+
+FFmpeg
+- Used to prepare and stream video.
+- License: GNU GPL. See tools\ffmpeg\LICENSE in the install folder.
+- Source: https://ffmpeg.org/ and https://www.gyan.dev/ffmpeg/builds/
+
+yt-dlp
+- Used to download playlist videos the user has rights to stream.
+- License: The Unlicense.
+- Source: https://github.com/yt-dlp/yt-dlp
+
+Node.js
+- Used as the JavaScript runtime for YouTube downloads.
+- License: MIT and bundled Node.js licenses. See tools\node\LICENSE in the install folder.
+- Source: https://nodejs.org/
+
+Only stream videos you own or have rights to use.

@@ -1,0 +1,11 @@
+{
+  "stream_key": "",
+  "rtmp_url": "rtmps://a.rtmps.youtube.com:443/live2",
+  "playlist": "",
+  "title": "24/7 Live",
+  "description": "24/7 live. The playlist loops until the stream is stopped.",
+  "resolution": "1080p",
+  "fps": 30,
+  "prevent_sleep": true,
+  "video_dir": ""
+}

@@ -1,0 +1,6 @@
+APP_NAME = "24/7 Live Creator"
+APP_VERSION = "1.1.0"
+APP_PUBLISHER = "BMTB"
+APP_EXE = "LiveCreator.exe"
+GITHUB_OWNER = "bankrollmadethisbeat"
+GITHUB_REPO = "24-7-live-creator"
