@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
 
-from updates import check_for_update, open_update_download
+from updates import check_for_update, download_update_installer, install_downloaded_update
 from version import APP_VERSION
 from engine import (
     BUNDLE,
@@ -30,6 +30,7 @@ from engine import (
     request_stop,
     reset_creator_files,
     save_config,
+    preview_playlist,
     start_supervisor,
     start_watchdog,
 )
@@ -260,9 +261,20 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/browse-folder":
                 self._send(200, browse_folder(str(data.get("purpose") or "source")))
                 return
-            if path == "/api/open-update":
+            if path == "/api/preview":
+                playlist = str(data.get("playlist") or "").strip()
+                self._send(200, preview_playlist(playlist))
+                return
+            if path == "/api/download-update":
                 try:
-                    self._send(200, open_update_download())
+                    ensure_video_library()
+                    self._send(200, download_update_installer())
+                except (OSError, RuntimeError) as exc:
+                    self._send(400, {"error": str(exc) or "Could not download the update installer."})
+                return
+            if path == "/api/run-update" or path == "/api/install-update":
+                try:
+                    self._send(200, install_downloaded_update(str(data.get("path") or "")))
                 except RuntimeError as exc:
                     self._send(400, {"error": str(exc)})
                 return

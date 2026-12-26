@@ -69,6 +69,20 @@ type UpdatePayload = {
   error: string
 }
 
+type PreviewPayload = {
+  ok: boolean
+  count: number
+  videos: string[]
+  error: string
+}
+
+type DownloadUpdatePayload = {
+  ok: boolean
+  path: string
+  latest: string
+  cached?: boolean
+}
+
 function formatUptime(seconds: number) {
   return [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60]
     .map((value) => String(value).padStart(2, '0')).join(':')
@@ -164,8 +178,13 @@ export default function App() {
   const [showKey, setShowKey] = useState(false)
   const [quality, setQuality] = useState<Quality>('1080p')
   const [videoDir, setVideoDir] = useState('')
-  const [appVersion, setAppVersion] = useState('1.1.1')
+  const [appVersion, setAppVersion] = useState('1.3.0')
   const [update, setUpdate] = useState<UpdatePayload | null>(null)
+  const [updateState, setUpdateState] = useState<'idle' | 'downloading' | 'saved' | 'installing' | 'error'>('idle')
+  const [updatePath, setUpdatePath] = useState('')
+  const [updateError, setUpdateError] = useState('')
+  const [preview, setPreview] = useState<PreviewPayload | null>(null)
+  const [previewing, setPreviewing] = useState(false)
   const [runQuality, setRunQuality] = useState<Quality>('1080p')
   const [position, setPosition] = useState(0)
   const [total, setTotal] = useState(0)
@@ -229,14 +248,28 @@ export default function App() {
         setKey(data.stream_key || '')
         setQuality(data.resolution in qualities ? data.resolution : '1080p')
         setVideoDir(data.video_dir || '')
-        setAppVersion(data.version || '1.1.1')
+        setAppVersion(data.version || '1.3.0')
         setRunQuality(data.resolution in qualities ? data.resolution : '1080p')
         applyStatus(data.status)
         setReady(true)
         if (!data.ffmpeg) setDialog('ffmpeg')
         api<UpdatePayload>('/api/update')
-          .then((info) => {
-            if (!cancelled) setUpdate(info)
+          .then(async (info) => {
+            if (cancelled) return
+            setUpdate(info)
+            if (!info.available) return
+            setUpdateState('downloading')
+            setUpdateError('')
+            try {
+              const saved = await api<DownloadUpdatePayload>('/api/download-update', {})
+              if (cancelled) return
+              setUpdatePath(saved.path)
+              setUpdateState('saved')
+            } catch (error) {
+              if (cancelled) return
+              setUpdateError(error instanceof Error ? error.message : 'Could not download the update installer.')
+              setUpdateState('error')
+            }
           })
           .catch(() => undefined)
       })
@@ -269,6 +302,34 @@ export default function App() {
     }, 400)
     return () => window.clearTimeout(saveTimer.current)
   }, [ready, title, description, source, key, quality, videoDir])
+
+  useEffect(() => {
+    if (!ready) return
+    const playlist = source.trim()
+    if (!playlist) {
+      setPreview(null)
+      setPreviewing(false)
+      return
+    }
+    let cancelled = false
+    setPreviewing(true)
+    const timer = window.setTimeout(() => {
+      api<PreviewPayload>('/api/preview', { playlist })
+        .then((result) => {
+          if (!cancelled) setPreview(result)
+        })
+        .catch((error: Error) => {
+          if (!cancelled) setPreview({ ok: false, count: 0, videos: [], error: error.message })
+        })
+        .finally(() => {
+          if (!cancelled) setPreviewing(false)
+        })
+    }, 500)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [ready, source])
 
   useEffect(() => {
     document.title = '24/7 Live Creator'
@@ -327,12 +388,21 @@ export default function App() {
     }
   }
 
-  async function downloadUpdate() {
+  async function installUpdate() {
+    setUpdateState('installing')
+    setUpdateError('')
     try {
-      await api('/api/open-update', {})
+      await saveForm()
+      let path = updatePath
+      if (!path) {
+        const saved = await api<DownloadUpdatePayload>('/api/download-update', {})
+        path = saved.path
+        setUpdatePath(path)
+      }
+      await api('/api/install-update', { path })
     } catch (error) {
-      setDialogMessage(error instanceof Error ? error.message : 'Could not open the update download.')
-      setDialog('start')
+      setUpdateError(error instanceof Error ? error.message : 'The update could not be installed.')
+      setUpdateState('error')
     }
   }
 
@@ -488,9 +558,19 @@ export default function App() {
               <section aria-label="Update available" className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#796124] bg-[#292110] px-4 py-3">
                 <div className="min-w-0">
                   <p className="font-semibold text-signal">Update {update.latest} is available</p>
-                  <p className="text-sm text-soft">This PC is on {update.current}. Download the new installer from GitHub.</p>
+                  <p className="text-sm text-soft">
+                    {updateState === 'downloading'
+                      ? `This PC is on ${update.current}. Downloading the update…`
+                      : updateState === 'saved'
+                        ? 'Update downloaded. Press UPDATE NOW to install it from this app.'
+                        : updateState === 'installing'
+                          ? 'Installing the update. The app will close and reopen.'
+                          : updateState === 'error'
+                            ? updateError
+                            : `This PC is on ${update.current}. Press UPDATE NOW to install it from this app.`}
+                  </p>
                 </div>
-                <button type="button" className={`${mono} inline-flex min-h-11 items-center gap-1.5 rounded-[8px] border border-[#ffe179] bg-linear-to-b from-[#ffe378] to-[#ffc927] px-3.5 text-[#1a1304]`} onClick={downloadUpdate}>DOWNLOAD UPDATE</button>
+                <button type="button" disabled={updateState === 'downloading' || updateState === 'installing'} className={`${mono} inline-flex min-h-11 items-center gap-1.5 rounded-[8px] border border-[#ffe179] bg-linear-to-b from-[#ffe378] to-[#ffc927] px-3.5 text-[#1a1304] disabled:cursor-not-allowed disabled:opacity-70`} onClick={installUpdate}>{updateState === 'installing' ? 'INSTALLING…' : updateState === 'downloading' ? 'DOWNLOADING…' : 'UPDATE NOW'}</button>
               </section>
             )}
             <section aria-label="Live status and controls" className={`relative flex flex-wrap items-center justify-between gap-x-4 gap-y-3 rounded-xl border bg-[linear-gradient(105deg,#282113,#191712_47%,#181714)] py-3 pr-4 pl-5 before:absolute before:inset-y-4 before:left-0 before:w-[3px] before:rounded-r ${phase === 'ERROR' ? 'border-[#743838] before:bg-danger' : 'border-[#5a471f] before:bg-signal'}`}>
@@ -539,6 +619,26 @@ export default function App() {
                 </div>
               </div>
               <p id="source-help" className="mt-2 text-sm text-soft">Video types: <span className="font-mono">{extensions}</span></p>
+              {(previewing || preview) && (
+                <div className={`mt-3 rounded-lg border px-3 py-2.5 ${preview && !preview.ok ? 'border-[#743838] bg-[#241616]' : 'border-[#4b3b21] bg-[#18150f]'}`}>
+                  <p className={`text-sm font-semibold ${preview && !preview.ok ? 'text-danger' : 'text-signal'}`}>
+                    {previewing ? 'Checking playlist…' : preview?.ok ? `${preview.count} video${preview.count === 1 ? '' : 's'} found` : preview?.error || 'Playlist could not be read'}
+                  </p>
+                  {!previewing && preview && preview.videos.length > 0 && (
+                    <ol className="mt-2 max-h-36 space-y-1 overflow-y-auto text-sm text-ink">
+                      {preview.videos.map((name, index) => (
+                        <li key={`${index}-${name}`} className="flex gap-2">
+                          <span className="w-6 shrink-0 font-mono text-soft">{index + 1}.</span>
+                          <span className="min-w-0 wrap-break-word">{name}</span>
+                        </li>
+                      ))}
+                    </ol>
+                  )}
+                  {!previewing && preview && !preview.ok && preview.count > 0 && (
+                    <p className="mt-1 text-sm text-soft">{preview.count} name{preview.count === 1 ? '' : 's'} read before the error.</p>
+                  )}
+                </div>
+              )}
               <div className="mt-3 grid gap-2 sm:grid-cols-[112px_minmax(0,1fr)_auto] sm:items-center">
                 <label className={mono} htmlFor="video-dir">VIDEO FOLDER</label>
                 <input id="video-dir" className={`${field} h-11`} value={videoDir} spellCheck={false} disabled={active} placeholder="Folder where videos download and play from" onChange={(event) => { setVideoDir(event.target.value); setResetMessage(''); setPickerMessage('') }}/>
@@ -547,7 +647,7 @@ export default function App() {
                   <button className={button} onClick={openVideoDir}><Icon name="folder"/>OPEN</button>
                 </div>
               </div>
-              <p className="mt-2 text-sm text-soft">Playlist videos download once into this folder. The live prepares matching files there and plays from those files. Later starts reuse the saved videos.</p>
+              <p className="mt-2 text-sm text-soft">Playlist videos download once into this folder. The live prepares matching files there and plays from those files. Later starts reuse the saved videos. New installers are saved in the updates folder inside it.</p>
             </Section>
 
             <Section number="03" title="STREAM KEY">

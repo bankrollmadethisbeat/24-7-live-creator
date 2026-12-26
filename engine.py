@@ -837,32 +837,102 @@ def media_info(path: Path) -> dict:
     return {"video": video, "audio": audio, "duration": duration}
 
 
+def list_youtube_entries(url: str) -> list[dict]:
+    last_error = "Could not read that YouTube link."
+    for client in YOUTUBE_CLIENTS:
+        cmd = yt_dlp_command(
+            [
+                "--flat-playlist",
+                "--yes-playlist",
+                "--extractor-args",
+                f"youtube:player_client={client}",
+                "--print",
+                "%(id)s\t%(title)s",
+                url,
+            ]
+        )
+        cookies = cookies_file()
+        if cookies:
+            cmd.extend(["--cookies", str(cookies)])
+        try:
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="ignore",
+                timeout=120,
+                creationflags=CREATE_NO_WINDOW,
+                env=tool_env(),
+            )
+        except subprocess.TimeoutExpired:
+            last_error = "Playlist lookup timed out. Check the link and try again."
+            continue
+        entries = []
+        seen = set()
+        for line in (result.stdout or "").splitlines():
+            raw = line.strip()
+            if not raw:
+                continue
+            video_id, _, title = raw.partition("\t")
+            video_id = video_id.strip()
+            title = (title or "").strip()
+            if not video_id or video_id in seen:
+                continue
+            seen.add(video_id)
+            entries.append({"id": video_id, "title": title if title and title.upper() != "NA" else video_id})
+        if entries:
+            return entries
+        err = (result.stderr or "").strip().splitlines()
+        if err:
+            last_error = err[-1][:180]
+    lowered = last_error.lower()
+    if any(token in lowered for token in ("400", "404", "unavailable", "does not exist", "private", "not found")):
+        raise RuntimeError("That YouTube link could not be read. Check the playlist or video URL.")
+    raise RuntimeError(last_error if last_error else "Could not read that YouTube link.")
+
+
+def preview_playlist(playlist_text: str) -> dict:
+    items = split_playlist_input(playlist_text)
+    if not items:
+        return {"ok": False, "count": 0, "videos": [], "error": "Paste a YouTube playlist, a folder of videos, or video files."}
+    videos: list[str] = []
+    try:
+        for item in items:
+            path = Path(item)
+            if path.exists() and path.is_dir():
+                found = collect_local_videos(path)
+                if not found:
+                    raise RuntimeError(f"No video files found in folder: {path}")
+                videos.extend(video.stem for video in found)
+                continue
+            if path.exists() and path.is_file():
+                if path.suffix.lower() in VIDEO_EXTS:
+                    videos.append(path.stem)
+                    continue
+                if path.suffix.lower() in LIST_EXTS:
+                    nested = preview_playlist("\n".join(parse_list_file(path)))
+                    if not nested.get("ok"):
+                        raise RuntimeError(str(nested.get("error") or "Could not read that list file."))
+                    videos.extend(nested.get("videos") or [])
+                    continue
+                raise RuntimeError(f"Unsupported file: {path.name}")
+            if is_youtube_url(item) or is_http_url(item):
+                videos.extend(entry["title"] for entry in list_youtube_entries(item))
+                continue
+            raise RuntimeError(f"Could not find playlist or video: {item}")
+    except RuntimeError as exc:
+        return {"ok": False, "count": len(videos), "videos": videos, "error": str(exc)}
+    if not videos:
+        return {"ok": False, "count": 0, "videos": [], "error": "No videos found in that source."}
+    return {"ok": True, "count": len(videos), "videos": videos, "error": ""}
+
+
 def list_youtube_ids(url: str) -> list[str]:
-    cmd = yt_dlp_command(
-        [
-            "--flat-playlist",
-            "--extractor-args",
-            "youtube:player_client=web_embedded",
-            "--print",
-            "%(id)s",
-            url,
-        ]
-    )
-    result = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="ignore",
-        creationflags=CREATE_NO_WINDOW,
-        env=tool_env(),
-    )
-    ids = []
-    for line in (result.stdout or "").splitlines():
-        video_id = line.strip()
-        if video_id and video_id not in ids:
-            ids.append(video_id)
-    return ids
+    try:
+        return [str(entry.get("id") or "") for entry in list_youtube_entries(url) if entry.get("id")]
+    except RuntimeError:
+        return []
 
 
 def download_height(cfg: dict | None = None) -> int:
@@ -950,16 +1020,31 @@ def video_files_for_id(dest_dir: Path, video_id: str) -> list[Path]:
     return [path for path in videos_with_audio(collect_local_videos(dest_dir)) if video_id in path.name]
 
 
+def ordered_playlist_files(dest_dir: Path, video_ids: list[str]) -> list[Path]:
+    files = []
+    for video_id in video_ids:
+        matches = video_files_for_id(dest_dir, video_id)
+        if matches:
+            files.append(sorted(matches, key=lambda path: path.name.lower())[0])
+    return files
+
+
+def missing_playlist_ids(dest_dir: Path, video_ids: list[str]) -> list[str]:
+    return [video_id for video_id in video_ids if not video_files_for_id(dest_dir, video_id)]
+
+
 def download_one_id(video_id: str, dest_dir: Path, index: int) -> None:
     if video_files_for_id(dest_dir, video_id):
         return
     outtmpl = str(dest_dir / f"{index:03d} - {video_id} - %(title).70B.%(ext)s")
-    for client in YOUTUBE_CLIENTS:
-        if stop_requested():
-            raise RuntimeError("Stopped")
-        run_yt_dlp(f"https://www.youtube.com/watch?v={video_id}", dest_dir, client, outtmpl)
-        if video_files_for_id(dest_dir, video_id):
-            return
+    for attempt in range(3):
+        for client in YOUTUBE_CLIENTS:
+            if stop_requested():
+                raise RuntimeError("Stopped")
+            run_yt_dlp(f"https://www.youtube.com/watch?v={video_id}", dest_dir, client, outtmpl)
+            if video_files_for_id(dest_dir, video_id):
+                return
+        log_line(f"Retrying video {video_id} with audio ({attempt + 1}/3).")
     raise RuntimeError(f"Could not download video {video_id} with audio.")
 
 
@@ -969,42 +1054,47 @@ def download_ids_parallel(video_ids: list[str], dest_dir: Path) -> None:
         return
     workers = min(DOWNLOAD_WORKERS, len(pending))
     log_line(f"Downloading {len(pending)} video(s) with {workers} at a time.")
-    write_status(state="downloading", message=f"Downloading {len(pending)} videos, {workers} at a time...")
+    write_status(
+        state="downloading",
+        message=f"Downloading {len(pending)} videos, {workers} at a time...",
+        index=0,
+        total=len(video_ids),
+    )
+    done = len(video_ids) - len(pending)
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = [pool.submit(download_one_id, video_id, dest_dir, index) for index, video_id in pending]
         for future in as_completed(futures):
             if stop_requested():
                 raise RuntimeError("Stopped")
-            future.result()
+            try:
+                future.result()
+            except RuntimeError as exc:
+                if str(exc) == "Stopped" or stop_requested():
+                    raise
+                log_line(str(exc))
+            done = len(video_ids) - len(missing_playlist_ids(dest_dir, video_ids))
+            write_status(
+                state="downloading",
+                message=f"Downloaded {done}/{len(video_ids)} videos with audio.",
+                index=done,
+                total=len(video_ids),
+            )
 
 
 def download_missing_ids(video_ids: list[str], dest_dir: Path) -> None:
-    have = {path.stem for path in videos_with_audio(collect_local_videos(dest_dir))}
     for video_id in video_ids:
         if stop_requested():
             raise RuntimeError("Stopped")
-        marker = dest_dir / f"{video_id}.mp4"
-        titled = [path for path in collect_local_videos(dest_dir) if video_id in path.name]
-        if marker.exists() and file_has_real_audio(marker):
+        if video_files_for_id(dest_dir, video_id):
             continue
-        if titled and all(file_has_real_audio(path) for path in titled):
-            continue
-        # Playlist files are named by title, so retry any missing count by ID.
-        if len(videos_with_audio(collect_local_videos(dest_dir))) >= len(video_ids):
-            return
         log_line(f"Re-downloading video with audio: {video_id}")
         write_status(state="downloading", message=f"Downloading audio for {video_id}...")
-        for client in YOUTUBE_CLIENTS:
-            run_yt_dlp(f"https://www.youtube.com/watch?v={video_id}", dest_dir, client)
-            downloaded = dest_dir / f"{video_id}.mp4"
-            # Single-video template may use NA as playlist index.
-            candidates = collect_local_videos(dest_dir)
-            newest = max(candidates, key=lambda p: p.stat().st_mtime) if candidates else None
-            if newest and file_has_real_audio(newest):
-                break
-            if downloaded.exists() and file_has_real_audio(downloaded):
-                break
-        have = {path.stem for path in videos_with_audio(collect_local_videos(dest_dir))}
+        try:
+            download_one_id(video_id, dest_dir, video_ids.index(video_id) + 1)
+        except RuntimeError as exc:
+            if str(exc) == "Stopped" or stop_requested():
+                raise
+            log_line(str(exc))
 
 
 def download_url(url: str, dest_dir: Path) -> list[Path]:
@@ -1012,18 +1102,18 @@ def download_url(url: str, dest_dir: Path) -> list[Path]:
     video_ids = list_youtube_ids(url) if is_youtube_url(url) else []
     expected = len(video_ids) if video_ids else 1
     purge_silent_videos(dest_dir)
+    if video_ids and not missing_playlist_ids(dest_dir, video_ids):
+        files = ordered_playlist_files(dest_dir, video_ids)
+        log_line(f"Using {len(files)} saved video(s) with audio from {dest_dir}.")
+        return require_audio(files)
     existing = videos_with_audio(collect_local_videos(dest_dir))
-    if existing and len(existing) >= expected:
+    if not video_ids and existing:
         log_line(f"Using {len(existing)} saved video(s) with audio from {dest_dir}.")
         return require_audio(existing)
     log_line(f"Downloading playlist: {url}")
     write_status(state="downloading", message=f"Downloading playlist videos with audio to {video_library()}...")
     last_code = 1
-    existing_files = collect_local_videos(dest_dir)
-    id_named_or_empty = (not existing_files) or all(
-        any(video_id in path.name for video_id in video_ids) for path in existing_files
-    )
-    if video_ids and id_named_or_empty:
+    if video_ids:
         try:
             download_ids_parallel(video_ids, dest_dir)
         except RuntimeError:
@@ -1031,24 +1121,37 @@ def download_url(url: str, dest_dir: Path) -> list[Path]:
                 raise
             log_line("Parallel download missed videos. Falling back to playlist download.")
         purge_silent_videos(dest_dir)
-        files = videos_with_audio(collect_local_videos(dest_dir))
-        if len(files) >= expected:
-            return require_audio(files)
+        if not missing_playlist_ids(dest_dir, video_ids):
+            return require_audio(ordered_playlist_files(dest_dir, video_ids))
     for client in YOUTUBE_CLIENTS:
         if stop_requested():
             raise RuntimeError("Stopped")
         log_line(f"Trying YouTube client: {client}")
         last_code = run_yt_dlp(url, dest_dir, client)
         purge_silent_videos(dest_dir)
-        files = videos_with_audio(collect_local_videos(dest_dir))
-        if len(files) >= expected:
+        if video_ids and not missing_playlist_ids(dest_dir, video_ids):
             if last_code != 0:
-                log_line(f"yt-dlp finished with code {last_code}; using {len(files)} video(s) with audio.")
+                log_line(f"yt-dlp finished with code {last_code}; using {expected} video(s) with audio.")
+            return require_audio(ordered_playlist_files(dest_dir, video_ids))
+        files = videos_with_audio(collect_local_videos(dest_dir))
+        if not video_ids and files:
             return require_audio(files)
-        log_line(f"Client {client} produced {len(files)}/{expected} video(s) with audio.")
+        have = expected - len(missing_playlist_ids(dest_dir, video_ids)) if video_ids else len(files)
+        log_line(f"Client {client} produced {have}/{expected} video(s) with audio.")
     if video_ids:
-        download_missing_ids(video_ids, dest_dir)
-        purge_silent_videos(dest_dir)
+        for _ in range(3):
+            missing = missing_playlist_ids(dest_dir, video_ids)
+            if not missing:
+                break
+            download_missing_ids(video_ids, dest_dir)
+            purge_silent_videos(dest_dir)
+        files = ordered_playlist_files(dest_dir, video_ids)
+        missing = missing_playlist_ids(dest_dir, video_ids)
+        if missing:
+            raise RuntimeError(
+                f"Only {len(files)} of {expected} playlist videos downloaded with audio. Press GO LIVE 24/7 again."
+            )
+        return require_audio(files)
     files = videos_with_audio(collect_local_videos(dest_dir))
     if len(files) < expected:
         raise RuntimeError(

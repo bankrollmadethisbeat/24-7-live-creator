@@ -1,6 +1,6 @@
 #define MyAppName "24/7 Live Creator"
 #define MyAppShortName "24-7 Live Creator"
-#define MyAppVersion "1.1.1"
+#define MyAppVersion "1.3.0"
 #define MyAppPublisher "BMTB"
 #define MyAppExeName "LiveCreator.exe"
 
@@ -14,7 +14,7 @@ DefaultGroupName={#MyAppShortName}
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 OutputDir=..\release
-OutputBaseFilename=24-7-Live-Creator-Setup-1.1.1
+OutputBaseFilename=24-7-Live-Creator-Setup-1.3.0
 SetupIconFile=..\assets\app.ico
 WizardImageFile=wizard-large.png
 WizardSmallImageFile=wizard-small.png,wizard-small-2x.png,wizard-small-3x.png
@@ -58,7 +58,7 @@ Name: "{group}\Uninstall {#MyAppShortName}"; Filename: "{uninstallexe}"
 Name: "{userstartup}\{#MyAppShortName} Watchdog"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--watchdog"; WorkingDir: "{app}"; IconFilename: "{app}\{#MyAppExeName}"
 
 [Run]
-Filename: "{app}\{#MyAppExeName}"; Description: "Open {#MyAppName}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Description: "Open {#MyAppName}"; Flags: nowait postinstall
 
 [UninstallRun]
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--stop"; Flags: runhidden waituntilterminated; RunOnceId: "StopLive"

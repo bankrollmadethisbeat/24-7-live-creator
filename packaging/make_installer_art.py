@@ -9,17 +9,30 @@ from PIL import Image, ImageDraw, ImageFont
 ROOT = Path(__file__).resolve().parent.parent
 ASSETS = ROOT / "assets"
 PACK = ROOT / "packaging"
+WEB_PUBLIC = ROOT / "web" / "public"
 SOURCE = Path(
     r"C:\Users\bankr\.cursor\projects\c-Users-bankr-OneDrive-Desktop-DRECASHLIVE"
     r"\assets\619459034_871321148987713_5187003593404457313_n__1_-15482f67-f893-4b73-8e82-6ddd4542de24.png"
 )
-BLACK = (0, 0, 0, 255)
+TRANSPARENT = (0, 0, 0, 0)
 YELLOW = (255, 212, 66, 255)
 CREAM = (255, 244, 214, 255)
 
 
+def knock_out_black(image: Image.Image) -> Image.Image:
+    cleaned = image.convert("RGBA")
+    pixels = cleaned.load()
+    width, height = cleaned.size
+    for y in range(height):
+        for x in range(width):
+            r, g, b, a = pixels[x, y]
+            if a < 20 or (r < 28 and g < 28 and b < 28):
+                pixels[x, y] = TRANSPARENT
+    return cleaned
+
+
 def crop_bmtb(src: Path) -> Image.Image:
-    image = Image.open(src).convert("RGBA")
+    image = knock_out_black(Image.open(src))
     pixels = image.load()
     width, height = image.size
     min_x, min_y, max_x, max_y = width, height, 0, 0
@@ -38,15 +51,11 @@ def crop_bmtb(src: Path) -> Image.Image:
         min(max_x + pad + 1, width),
         min(max_y + pad + 1, height),
     )
-    cropped = image.crop(box)
-    # Keep the original black field so the yellow mark stays readable.
-    canvas = Image.new("RGBA", cropped.size, BLACK)
-    canvas.alpha_composite(cropped)
-    return canvas
+    return knock_out_black(image.crop(box))
 
 
-def fit(image: Image.Image, size: tuple[int, int], fill=BLACK) -> Image.Image:
-    canvas = Image.new("RGBA", size, fill)
+def fit(image: Image.Image, size: tuple[int, int]) -> Image.Image:
+    canvas = Image.new("RGBA", size, TRANSPARENT)
     fitted = image.copy()
     fitted.thumbnail(size, Image.Resampling.LANCZOS)
     x = (size[0] - fitted.width) // 2
@@ -69,7 +78,7 @@ def font(size: int, bold: bool = True) -> ImageFont.FreeTypeFont:
 
 
 def make_small(logo: Image.Image, width: int, height: int) -> Image.Image:
-    canvas = Image.new("RGBA", (width, height), BLACK)
+    canvas = Image.new("RGBA", (width, height), TRANSPARENT)
     inset = max(1, width // 28)
     mark = fit(logo, (width - inset * 2, height - inset * 2))
     canvas.alpha_composite(mark, (inset, inset))
@@ -100,8 +109,10 @@ def make_large(app_icon: Image.Image, bmtb: Image.Image) -> Image.Image:
 def main() -> None:
     ASSETS.mkdir(exist_ok=True)
     PACK.mkdir(exist_ok=True)
+    WEB_PUBLIC.mkdir(exist_ok=True)
     bmtb = crop_bmtb(SOURCE)
     bmtb.save(ASSETS / "bmtb-logo.png")
+    bmtb.save(WEB_PUBLIC / "company-logo.png")
     app_icon = Image.open(ASSETS / "app.png")
 
     make_small(bmtb, 55, 58).save(PACK / "wizard-small.png")

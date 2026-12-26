@@ -1,21 +1,20 @@
 24/7 Live Creator
-Version 1.1.1
+Version 1.3.0
 
 Install
-1. Run 24-7-Live-Creator-Setup-1.1.1.exe.
+1. Run 24-7-Live-Creator-Setup-1.3.0.exe.
 2. Open 24-7 Live Creator from the Desktop, Start menu, or Windows search.
 
 Use
 1. Set the YouTube live title and description.
-2. Paste a YouTube playlist URL, or choose a folder or video files.
+2. Paste a YouTube playlist URL, or choose a folder or video files. Check the video names and count shown under the source.
 3. Choose the video folder. Playlist videos download there, and the live plays from that folder.
 4. Paste your YouTube stream key from YouTube Studio.
 5. Choose 1080p, 720p, or 480p.
 6. Press GO LIVE 24/7.
 
 Updates
-When the app opens, it checks GitHub for a newer version. If an update is available, press DOWNLOAD UPDATE and run the new installer.
-https://github.com/bankrollmadethisbeat/24-7-live-creator/releases
+When the app opens, it checks for a newer version. If an update is available, press UPDATE NOW. The app downloads and installs the update. You do not need to open GitHub.
 
 Video folder
 - Default folder: Videos\24-7 Live Creator
@@ -23,6 +22,7 @@ Video folder
 - Prepared playback files go in the ready folder inside it.
 - The live plays the prepared files. Later starts reuse videos already in the folder.
 - Playlist downloads fetch several videos at a time, up to the selected quality.
+- Every playlist video is downloaded with audio, including large playlists. The folder then plays in a loop.
 
 YouTube Studio
 - Auto-start: ON
