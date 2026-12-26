@@ -10,8 +10,10 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -56,6 +58,10 @@ VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v", ".flv", ".ts", ".
 LIST_EXTS = {".txt", ".m3u", ".m3u8"}
 FORMAT_LEFTOVER_RE = re.compile(r"\.f\d+\.", re.I)
 YOUTUBE_CLIENTS = ("web_embedded", "mweb")
+DOWNLOAD_WORKERS = 3
+DOWNLOAD_FRAGMENTS = 8
+CHILD_LOCK = threading.Lock()
+ACTIVE_CHILDREN: set[int] = set()
 YOUTUBE_RE = re.compile(
     r"(https?://)?(www\.)?(youtube\.com|youtu\.be|music\.youtube\.com|m\.youtube\.com)/",
     re.I,
@@ -353,10 +359,40 @@ def process_alive(pid, names: tuple[str, ...] | None = None) -> bool:
 
 
 def read_pid(path: Path) -> int | None:
+    pids = read_pids(path)
+    return pids[0] if pids else None
+
+
+def read_pids(path: Path) -> list[int]:
     try:
-        return int(path.read_text(encoding="utf-8").strip())
-    except (OSError, ValueError):
-        return None
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return []
+    pids = []
+    for line in text.splitlines():
+        try:
+            pid = int(line.strip())
+        except ValueError:
+            continue
+        if pid > 0:
+            pids.append(pid)
+    return pids
+
+
+def track_child(pid: int) -> None:
+    ensure_dirs()
+    with CHILD_LOCK:
+        ACTIVE_CHILDREN.add(int(pid))
+        CHILD_PID.write_text("\n".join(str(item) for item in sorted(ACTIVE_CHILDREN)) + "\n", encoding="utf-8")
+
+
+def untrack_child(pid: int) -> None:
+    with CHILD_LOCK:
+        ACTIVE_CHILDREN.discard(int(pid))
+        if ACTIVE_CHILDREN:
+            CHILD_PID.write_text("\n".join(str(item) for item in sorted(ACTIVE_CHILDREN)) + "\n", encoding="utf-8")
+            return
+    clear_pid(CHILD_PID)
 
 
 def write_pid(path: Path, pid: int) -> None:
@@ -407,10 +443,15 @@ def request_stop() -> None:
     python_names = helper_names()
     targets = (
         (FFMPEG_PID, ("ffmpeg.exe",)),
-        (CHILD_PID, ("ffmpeg.exe", "yt-dlp.exe", *python_names)),
         (ENGINE_PID, python_names),
         (SUPERVISOR_PID, python_names),
     )
+    child_names = ("ffmpeg.exe", "yt-dlp.exe", *python_names)
+    for pid in read_pids(CHILD_PID):
+        kill_pid(pid, tree=True, names=child_names)
+    clear_pid(CHILD_PID)
+    with CHILD_LOCK:
+        ACTIVE_CHILDREN.clear()
     for path, names in targets:
         pid = read_pid(path)
         if pid:
@@ -824,11 +865,26 @@ def list_youtube_ids(url: str) -> list[str]:
     return ids
 
 
-def run_yt_dlp(url: str, dest_dir: Path, client: str) -> int:
+def download_height(cfg: dict | None = None) -> int:
+    cfg = cfg or load_config()
+    return {"1080p": 1080, "720p": 720, "480p": 480}.get(str(cfg.get("resolution") or "1080p"), 1080)
+
+
+def download_format(cfg: dict | None = None) -> str:
+    height = download_height(cfg)
+    return (
+        f"best[height<={height}][protocol^=m3u8][acodec!=none][vcodec!=none]/"
+        f"best[height<={height}][acodec!=none][vcodec!=none]/"
+        f"bv*[height<={height}]+ba/"
+        "best[acodec!=none][vcodec!=none]/bv*+ba/b"
+    )
+
+
+def run_yt_dlp(url: str, dest_dir: Path, client: str, outtmpl: str | None = None) -> int:
     ffmpeg = find_ffmpeg()
     if not ffmpeg:
         raise RuntimeError("FFmpeg was not found. Reinstall 24/7 Live Creator.")
-    outtmpl = str(dest_dir / "%(playlist_index)03d - %(title).80B.%(ext)s")
+    template = outtmpl or str(dest_dir / "%(playlist_index)03d - %(id)s - %(title).70B.%(ext)s")
     cmd = yt_dlp_command(
         [
             "--yes-playlist",
@@ -842,18 +898,18 @@ def run_yt_dlp(url: str, dest_dir: Path, client: str) -> int:
             "15",
             "--fragment-retries",
             "15",
-            "--sleep-requests",
-            "1",
+            "--concurrent-fragments",
+            str(DOWNLOAD_FRAGMENTS),
             "--ffmpeg-location",
             str(ffmpeg.parent),
             "--extractor-args",
             f"youtube:player_client={client}",
             "-f",
-            "best[acodec!=none][vcodec!=none]/bv*+ba/b",
+            download_format(),
             "--merge-output-format",
             "mp4",
             "-o",
-            outtmpl,
+            template,
             url,
         ]
     )
@@ -870,7 +926,7 @@ def run_yt_dlp(url: str, dest_dir: Path, client: str) -> int:
         creationflags=CREATE_NO_WINDOW,
         env=tool_env(),
     )
-    write_pid(CHILD_PID, proc.pid)
+    track_child(proc.pid)
     assert proc.stdout is not None
     try:
         for line in proc.stdout:
@@ -887,7 +943,39 @@ def run_yt_dlp(url: str, dest_dir: Path, client: str) -> int:
                 handle.write(text + "\n")
         return proc.wait()
     finally:
-        clear_pid(CHILD_PID)
+        untrack_child(proc.pid)
+
+
+def video_files_for_id(dest_dir: Path, video_id: str) -> list[Path]:
+    return [path for path in videos_with_audio(collect_local_videos(dest_dir)) if video_id in path.name]
+
+
+def download_one_id(video_id: str, dest_dir: Path, index: int) -> None:
+    if video_files_for_id(dest_dir, video_id):
+        return
+    outtmpl = str(dest_dir / f"{index:03d} - {video_id} - %(title).70B.%(ext)s")
+    for client in YOUTUBE_CLIENTS:
+        if stop_requested():
+            raise RuntimeError("Stopped")
+        run_yt_dlp(f"https://www.youtube.com/watch?v={video_id}", dest_dir, client, outtmpl)
+        if video_files_for_id(dest_dir, video_id):
+            return
+    raise RuntimeError(f"Could not download video {video_id} with audio.")
+
+
+def download_ids_parallel(video_ids: list[str], dest_dir: Path) -> None:
+    pending = [(index, video_id) for index, video_id in enumerate(video_ids, start=1) if not video_files_for_id(dest_dir, video_id)]
+    if not pending:
+        return
+    workers = min(DOWNLOAD_WORKERS, len(pending))
+    log_line(f"Downloading {len(pending)} video(s) with {workers} at a time.")
+    write_status(state="downloading", message=f"Downloading {len(pending)} videos, {workers} at a time...")
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(download_one_id, video_id, dest_dir, index) for index, video_id in pending]
+        for future in as_completed(futures):
+            if stop_requested():
+                raise RuntimeError("Stopped")
+            future.result()
 
 
 def download_missing_ids(video_ids: list[str], dest_dir: Path) -> None:
@@ -931,6 +1019,21 @@ def download_url(url: str, dest_dir: Path) -> list[Path]:
     log_line(f"Downloading playlist: {url}")
     write_status(state="downloading", message=f"Downloading playlist videos with audio to {video_library()}...")
     last_code = 1
+    existing_files = collect_local_videos(dest_dir)
+    id_named_or_empty = (not existing_files) or all(
+        any(video_id in path.name for video_id in video_ids) for path in existing_files
+    )
+    if video_ids and id_named_or_empty:
+        try:
+            download_ids_parallel(video_ids, dest_dir)
+        except RuntimeError:
+            if stop_requested():
+                raise
+            log_line("Parallel download missed videos. Falling back to playlist download.")
+        purge_silent_videos(dest_dir)
+        files = videos_with_audio(collect_local_videos(dest_dir))
+        if len(files) >= expected:
+            return require_audio(files)
     for client in YOUTUBE_CLIENTS:
         if stop_requested():
             raise RuntimeError("Stopped")

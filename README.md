@@ -4,7 +4,7 @@
 
 ## Public install
 
-1. Run `release\24-7-Live-Creator-Setup-1.1.0.exe`.
+1. Run `release\24-7-Live-Creator-Setup-1.1.1.exe`.
 2. Open **24-7 Live Creator** from the Desktop, Start menu, or Windows search.
 3. Edit the live title and description.
 4. Paste a YouTube playlist URL, or choose a folder of videos.
@@ -12,7 +12,7 @@
 6. Paste your YouTube stream key.
 7. Press **GO LIVE 24/7**.
 
-The default video folder is `Videos\24-7 Live Creator`. Downloads are saved once, matching playback files are prepared in that same folder, and later starts reuse those files.
+The default video folder is `Videos\24-7 Live Creator`. Downloads are saved once, matching playback files are prepared in that same folder, and later starts reuse those files. Playlist downloads run several videos at a time and only fetch up to the selected quality.
 
 The live keeps running if you close the window. The installer does not need Python, FFmpeg, or Node.js on the PC.
 
@@ -72,6 +72,6 @@ cd ..
 python build_release.py
 ```
 
-The setup file is written to `release\24-7-Live-Creator-Setup-1.1.0.exe`.
+The setup file is written to `release\24-7-Live-Creator-Setup-1.1.1.exe`.
 
-Publish that installer as a GitHub Release asset named like `24-7-Live-Creator-Setup-1.1.0.exe` so installed copies can find the update.
+Publish that installer as a GitHub Release asset named like `24-7-Live-Creator-Setup-1.1.1.exe` so installed copies can find the update.

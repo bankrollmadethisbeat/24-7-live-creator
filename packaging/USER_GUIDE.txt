@@ -1,8 +1,8 @@
 24/7 Live Creator
-Version 1.1.0
+Version 1.1.1
 
 Install
-1. Run 24-7-Live-Creator-Setup-1.1.0.exe.
+1. Run 24-7-Live-Creator-Setup-1.1.1.exe.
 2. Open 24-7 Live Creator from the Desktop, Start menu, or Windows search.
 
 Use
@@ -22,6 +22,7 @@ Video folder
 - Downloaded videos go in the downloads folder inside it.
 - Prepared playback files go in the ready folder inside it.
 - The live plays the prepared files. Later starts reuse videos already in the folder.
+- Playlist downloads fetch several videos at a time, up to the selected quality.
 
 YouTube Studio
 - Auto-start: ON
